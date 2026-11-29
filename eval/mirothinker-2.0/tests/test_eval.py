@@ -462,16 +462,16 @@ def test_short_answer_judge_retries_transient_empty_replies(tmp_path: Path, monk
     bench = ShortAnswerBenchmark(
         benchmark="xbench_deepsearch",
         tasks_file=tasks_file,
-        judge={"api_base": "http://127.0.0.1:9/v1", "api_key": "k", "backoff_base_s": 0.0},
+        judge={"api_base": "http://127.0.0.1:9/v1", "api_key": "k", "max_tokens": 4096, "backoff_base_s": 0.0},
     )
     assert bench.judge["attempts"] == 5
 
     replies = [
-        {"choices": [{"message": {"content": ""}}]},
-        {"choices": [{"message": {"content": ""}}]},
-        {"choices": [{"message": {"content": [{"type": "text", "text": '{"correct": true, "why": "exact"}'}]}}]},
+        {"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+        {"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": [{"type": "text", "text": '{"correct": true, "why": "exact"}'}]}}]},
     ]
-    calls = 0
+    seen_max_tokens: list[int] = []
 
     class _FakeResp:
         def __init__(self, body: bytes):
@@ -486,17 +486,17 @@ def test_short_answer_judge_retries_transient_empty_replies(tmp_path: Path, monk
         def __exit__(self, *_exc):
             return False
 
-    def fake_urlopen(_req, timeout=None):
-        nonlocal calls
-        payload = replies[calls]
-        calls += 1
+    def fake_urlopen(req, timeout=None):
+        sent = json.loads(req.data.decode("utf-8"))
+        seen_max_tokens.append(sent["max_tokens"])
+        payload = replies[len(seen_max_tokens) - 1]
         return _FakeResp(json.dumps(payload).encode("utf-8"))
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     res = bench.judge_equivalence("What is 2+2?", "4", "Four (4)")
     assert res["correct"] is True
     assert res["attempt"] == 3
-    assert calls == 3
+    assert seen_max_tokens == [4096, 8192, 16384]
 
 
 def test_aa_lcr_default_judge_and_regrade(tmp_path: Path):

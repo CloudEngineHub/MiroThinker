@@ -129,11 +129,13 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
     api_base = str(judge.get("api_base") or "").rstrip("/")
     if not api_base:
         raise JudgeError("judge.api_base is required")
+    cur_max_tokens = int(judge.get("max_tokens", 16))
+    max_tokens_cap = int(judge.get("max_tokens_cap", max(cur_max_tokens, 32768)))
     payload = {
         "model": judge.get("model"),
         "messages": messages,
         "temperature": float(judge.get("temperature", 0.0)),
-        "max_tokens": int(judge.get("max_tokens", 16)),
+        "max_tokens": cur_max_tokens,
         **(judge.get("extra_body") or {}),
     }
     headers = {"Content-Type": "application/json", "User-Agent": "openai-python/1.0"}
@@ -142,6 +144,7 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
     attempts, last = int(judge.get("attempts", 5)), None
     backoff_base = float(judge.get("backoff_base_s", 3.0))
     for attempt in range(1, attempts + 1):
+        payload["max_tokens"] = cur_max_tokens
         req = urllib.request.Request(
             api_base + "/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -152,10 +155,13 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
             with urllib.request.urlopen(req, timeout=float(judge.get("timeout_s", 300))) as resp:
                 data = json.loads(resp.read())
             choice = data["choices"][0]
+            finish_reason = choice.get("finish_reason")
             text = _extract_message_text((choice.get("message") or {}).get("content"))
-            if not text.strip() or choice.get("finish_reason") == "length":
+            if not text.strip() or finish_reason == "length":
+                prev_budget = cur_max_tokens
+                cur_max_tokens = min(max_tokens_cap, max(cur_max_tokens * 2, 8192))
                 raise ValueError(
-                    f"judge reply empty or truncated (finish_reason={choice.get('finish_reason')!r}): "
+                    f"judge reply empty or truncated (finish_reason={finish_reason!r}, max_tokens={prev_budget}): "
                     f"{json.dumps(data)[:300]}"
                 )
             return {

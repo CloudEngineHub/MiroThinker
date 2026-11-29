@@ -635,11 +635,18 @@ def main(argv: list[str] | None = None) -> int:
     judge_model = os.environ.get("JUDGE_MODEL", "claude-sonnet-4-6")
     judge_api_base = os.environ.get("JUDGE_API_BASE") or os.environ.get("OPENAI_BASE_URL")
     judge_key = os.environ.get("JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    judge_cfg: dict[str, Any] = {"api_base": judge_api_base, "api_key": judge_key, "model": judge_model}
+    if os.environ.get("JUDGE_TEMPERATURE"):
+        judge_cfg["temperature"] = float(os.environ["JUDGE_TEMPERATURE"])
+    if os.environ.get("JUDGE_MAX_TOKENS"):
+        judge_cfg["max_tokens"] = int(os.environ["JUDGE_MAX_TOKENS"])
+    if os.environ.get("JUDGE_REASONING_EFFORT"):
+        judge_cfg["extra_body"] = {"reasoning_effort": os.environ["JUDGE_REASONING_EFFORT"].strip()}
 
     bench = ShortAnswerBenchmark(
         benchmark=args.benchmark,
         tasks_file=Path(args.data),
-        judge={"api_base": judge_api_base, "api_key": judge_key, "model": judge_model},
+        judge=judge_cfg,
         dry_run=args.only_generate,
     )
     bench.validate()

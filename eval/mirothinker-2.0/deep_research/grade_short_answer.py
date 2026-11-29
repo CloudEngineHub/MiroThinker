@@ -152,10 +152,11 @@ class ShortAnswerBenchmark:
         self.match = spec["match"]
         self.tasks_path = Path(tasks_file).expanduser()
         self.dry_run = dry_run
-        default_judge = {
+        default_judge: dict[str, Any] = {
             "model": "claude-sonnet-4-6",
             "temperature": 0.0,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
+            "max_tokens_cap": 32768,
             "timeout_s": 300.0,
             "attempts": 5,
             "backoff_base_s": 3.0,
@@ -191,14 +192,17 @@ class ShortAnswerBenchmark:
 
     def judge_equivalence(self, question: str, gold: str, answer: str) -> dict[str, Any]:
         api_base = str(self.judge["api_base"]).rstrip("/")
-        payload = {
+        cur_max_tokens = int(self.judge.get("max_tokens", 8192))
+        max_tokens_cap = int(self.judge.get("max_tokens_cap", max(cur_max_tokens, 32768)))
+        payload: dict[str, Any] = {
             "model": self.judge.get("model"),
             "temperature": float(self.judge.get("temperature", 0.0)),
-            "max_tokens": int(self.judge.get("max_tokens", 4096)),
+            "max_tokens": cur_max_tokens,
             "messages": [
                 {"role": "system", "content": JUDGE_SYSTEM},
                 {"role": "user", "content": f"Question: {question}\nGold: {gold}\nCandidate: {answer[:2000]}"},
             ],
+            **(self.judge.get("extra_body") or {}),
         }
         headers = {
             "Content-Type": "application/json",
@@ -208,6 +212,7 @@ class ShortAnswerBenchmark:
         attempts, last = int(self.judge.get("attempts", 5)), None
         backoff_base = float(self.judge.get("backoff_base_s", 3.0))
         for attempt in range(1, attempts + 1):
+            payload["max_tokens"] = cur_max_tokens
             req = urllib.request.Request(
                 api_base + "/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
@@ -218,18 +223,27 @@ class ShortAnswerBenchmark:
                 with urllib.request.urlopen(req, timeout=float(self.judge.get("timeout_s", 300))) as resp:
                     data = json.loads(resp.read())
                 choice = (data.get("choices") or [{}])[0]
+                finish_reason = choice.get("finish_reason")
                 text = _extract_message_text((choice.get("message") or {}).get("content"))
-                parsed = parse_json_loose(text)
-                if parsed is None or "correct" not in parsed:
-                    last = f"judge reply holds no {{\"correct\": ...}} JSON: {text[-300:]!r}"
+                if not text.strip() or finish_reason == "length":
+                    prev_budget = cur_max_tokens
+                    cur_max_tokens = min(max_tokens_cap, max(cur_max_tokens * 2, 8192))
+                    last = (
+                        f"judge reply empty or truncated (finish_reason={finish_reason!r}, "
+                        f"max_tokens={prev_budget}): {text[-300:]!r}"
+                    )
                 else:
-                    return {
-                        "correct": bool(parsed["correct"]),
-                        "why": str(parsed.get("why", ""))[:500],
-                        "model": data.get("model") or payload["model"],
-                        "usage": data.get("usage"),
-                        "attempt": attempt,
-                    }
+                    parsed = parse_json_loose(text)
+                    if parsed is None or "correct" not in parsed:
+                        last = f"judge reply holds no {{\"correct\": ...}} JSON: {text[-300:]!r}"
+                    else:
+                        return {
+                            "correct": bool(parsed["correct"]),
+                            "why": str(parsed.get("why", ""))[:500],
+                            "model": data.get("model") or payload["model"],
+                            "usage": data.get("usage"),
+                            "attempt": attempt,
+                        }
             except urllib.error.HTTPError as exc:
                 last = f"judge HTTP {exc.code}: {exc.read()[:300]!r}"
             except (
@@ -350,15 +364,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-dir", required=True, help="Run directory containing tasks/<id>/_meta.json")
     ap.add_argument("--judge-api-base", default=os.environ.get("JUDGE_API_BASE") or os.environ.get("OPENAI_BASE_URL"))
     ap.add_argument("--judge-api-key-env", default="JUDGE_API_KEY")
-    ap.add_argument("--judge-model", default="claude-sonnet-4-6")
+    ap.add_argument("--judge-model", default=os.environ.get("JUDGE_MODEL", "claude-sonnet-4-6"))
     ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--regrade", action="store_true")
     args = ap.parse_args(argv)
 
     judge_key = os.environ.get(args.judge_api_key_env) or os.environ.get("OPENAI_API_KEY") or ""
+    judge_cfg: dict[str, Any] = {"api_base": args.judge_api_base, "api_key": judge_key, "model": args.judge_model}
+    if os.environ.get("JUDGE_TEMPERATURE"):
+        judge_cfg["temperature"] = float(os.environ["JUDGE_TEMPERATURE"])
+    if os.environ.get("JUDGE_MAX_TOKENS"):
+        judge_cfg["max_tokens"] = int(os.environ["JUDGE_MAX_TOKENS"])
+    if os.environ.get("JUDGE_REASONING_EFFORT"):
+        judge_cfg["extra_body"] = {"reasoning_effort": os.environ["JUDGE_REASONING_EFFORT"].strip()}
     bench = ShortAnswerBenchmark(
         benchmark=args.benchmark,
         tasks_file=Path(args.tasks_file),
-        judge={"api_base": args.judge_api_base, "api_key": judge_key, "model": args.judge_model},
+        judge=judge_cfg,
     )
     bench.validate()
     tasks = bench.load_tasks()
@@ -373,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest_info={"domain": "deep_research", "benchmark": args.benchmark, "judge_model": args.judge_model},
         grade_concurrency=args.concurrency,
         only_grade=True,
+        regrade=args.regrade,
     )
     write_json(Path(args.run_dir) / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
