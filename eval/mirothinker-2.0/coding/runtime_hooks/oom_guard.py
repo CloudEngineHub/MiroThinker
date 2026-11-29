@@ -32,13 +32,20 @@ def is_protected_argv(argv: list[str]) -> bool:
     if not argv:
         return False
     # Strip trailing prompt payload (`--task <msg>` on run.py or `-m <msg>` after `raven agent`)
-    # so prompt text mentioning `/opt/raven` never shields a user-spawned child process.
+    # so prompt text mentioning `/opt/raven` never shields a user-spawned child process, while
+    # supporting both direct venv Python and explicit `ld-linux-x86-64.so.2 --library-path ...` launch.
     head: list[str] = []
+    saw_raven_agent = False
     for idx, tok in enumerate(argv):
-        if tok == "--task" or (idx >= 3 and tok == "-m"):
+        if tok == "--task":
             break
+        if tok == "-m":
+            if argv[idx : idx + 3] == ["-m", "raven", "agent"]:
+                saw_raven_agent = True
+            elif saw_raven_agent or idx >= 2:
+                break
         head.append(tok)
-    if len(head) >= 4 and head[1:4] == ["-m", "raven", "agent"]:
+    if saw_raven_agent:
         return True
     return any(any(k in tok for k in KEEP) for tok in head)
 

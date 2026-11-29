@@ -16,6 +16,9 @@ import sys
 
 _TARGET = "raven.sandbox.direct_executor"
 _FILE = os.environ.get("RC_IMAGE_ENV_FILE")
+_PY_WRAPPER = os.environ.get("MT2_PYTHON_WRAPPER")
+if _PY_WRAPPER and os.path.isfile(_PY_WRAPPER):
+    sys.executable = _PY_WRAPPER
 STATE: dict[str, object] = {"file": _FILE, "loaded": False, "error": None, "keys": 0, "patched": []}
 ENV: dict[str, str] = {}
 

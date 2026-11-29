@@ -444,6 +444,7 @@ def load_swe_verified_tasks(
 
 _IMAGE_LOAD_LOCKS: dict[str, threading.Lock] = {}
 _IMAGE_LOAD_GUARD = threading.Lock()
+_IMAGE_LOAD_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get("MT2_IMAGE_LOAD_CONCURRENCY", "4"))))
 _IMAGE_PULL_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get("MT2_IMAGE_PULL_CONCURRENCY", "2"))))
 _OCI_PINS_CACHE: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
 _OCI_PINS_GUARD = threading.Lock()
@@ -811,7 +812,8 @@ def ensure_task_image(
         oci_pins = os.environ.get("OCI_IMAGE_PINS", "").strip()
         oci_blobs = os.environ.get("OCI_BLOB_DIRS", "").strip()
         if oci_pins and oci_blobs:
-            oci_loaded = _load_oci_pinned_image(task.task_id, img, oci_pins, oci_blobs)
+            with _IMAGE_LOAD_SEM:
+                oci_loaded = _load_oci_pinned_image(task.task_id, img, oci_pins, oci_blobs)
             if oci_loaded is not None:
                 loaded_ref, loaded_id = oci_loaded
                 if image_leases is not None and loaded_ref:
@@ -834,7 +836,8 @@ def ensure_task_image(
                 tar_path = Path(base_dir) / fname
                 if not tar_path.is_file():
                     continue
-                loaded_ref, loaded_id = _load_docker_archive(tar_path)
+                with _IMAGE_LOAD_SEM:
+                    loaded_ref, loaded_id = _load_docker_archive(tar_path)
                 if image_leases is not None and loaded_ref:
                     image_leases.bind(task.task_id, loaded_ref)
                 target = img or loaded_ref or f"mt2-task/{task.task_id}:local"
@@ -1277,21 +1280,29 @@ def run_coding_task_docker(
                 ),
             ]
         )
-        # 1. On musl/Alpine containers, expose read-only host glibc loader so host Python venv runs natively;
-        #    then start wire_bridge inside container and verify Raven runtime imports cleanly.
-        musl_shim = (
-            "if [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ -e /opt/host-glibc/ld-linux-x86-64.so.2 ]; then "
-            "mkdir -p /lib64 /lib /usr/lib && ln -sf /opt/host-glibc/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 "
-            "&& { [ ! -e /lib/x86_64-linux-gnu ] && ln -sf /opt/host-glibc /lib/x86_64-linux-gnu || true; } "
-            "&& { [ ! -e /usr/lib/x86_64-linux-gnu ] && ln -sf /opt/host-glibc /usr/lib/x86_64-linux-gnu || true; }; "
-            "fi\n"
+        # 1. Probe native venv Python first; if the container uses musl (with or without gcompat/libc6-compat)
+        #    or an older glibc incompatible with the host Python build, generate a zero-mutation `/tmp/.mt2-py`
+        #    wrapper invoking `/opt/host-glibc/ld-linux-x86-64.so.2 --library-path /opt/host-glibc` without
+        #    altering `/lib64` or `/lib` of the container's native toolchain.
+        py_q = shlex.quote(py_bin)
+        probe_cmd = (
+            f"PYTHONPATH={shlex.quote(py_path_in_container)} \"$PY_EXEC\" "
+            "-c 'import ssl, sqlite3, raven; print(\"RAVEN_RUNTIME_OK\")'"
         )
         _, bridge_out = box.run(
-            f"{musl_shim}"
-            f"PYTHONPATH={shlex.quote(py_path_in_container)} {py_bin} -c 'import ssl, sqlite3, raven; print(\"RAVEN_RUNTIME_OK\")'\n"
-            f"CODE_MODEL_API_KEY={shlex.quote(api_key)} nohup {py_bin} /control/wire_bridge.py "
+            f"PY_EXEC={py_q}\n"
+            f"if ! {probe_cmd} 2>/dev/null; then\n"
+            "  if [ -x /opt/host-glibc/ld-linux-x86-64.so.2 ]; then\n"
+            f"    printf '#!/bin/sh\\nexec /opt/host-glibc/ld-linux-x86-64.so.2 --library-path /opt/host-glibc %s \"$@\"\\n' {py_q} >/tmp/.mt2-py\n"
+            "    chmod 755 /tmp/.mt2-py\n"
+            "    PY_EXEC=/tmp/.mt2-py\n"
+            "  fi\n"
+            f"  {probe_cmd}\n"
+            "fi\n"
+            "printf '%s' \"$PY_EXEC\" >/control/py_exec.txt\n"
+            f"CODE_MODEL_API_KEY={shlex.quote(api_key)} nohup \"$PY_EXEC\" /control/wire_bridge.py "
             "--port 18080 --socket /model_sock/m.sock --wire /control/wire >/control/bridge.log 2>&1 &\n"
-            f"{py_bin} -c 'import socket,time\n"
+            "\"$PY_EXEC\" -c 'import socket,time\n"
             "for _ in range(40):\n"
             "  try: socket.create_connection((\"127.0.0.1\",18080),2).close(); print(\"BRIDGE_UP\"); break\n"
             "  except OSError: time.sleep(0.25)'",
@@ -1304,6 +1315,13 @@ def run_coding_task_docker(
                 "error": f"container runtime/bridge probe failed: {bridge_out[-400:]}",
                 "failure": {"category": "environment", "detail": "runtime_or_bridge_probe_failed"},
             }
+        raw_py_bin = py_bin
+        py_exec = (
+            (control / "py_exec.txt").read_text(encoding="utf-8").strip()
+            if (control / "py_exec.txt").is_file()
+            else ""
+        ) or raw_py_bin
+        py_bin = shlex.quote(py_exec)
         # 2. Prep CA / scrub if configured
         if extra_Prep:
             prep_rc, prep_out = box.run("\n".join(["set +e", *extra_Prep, "exit 0"]), timeout_s=600, user="0")
@@ -1320,6 +1338,7 @@ def run_coding_task_docker(
 
         # 4. Stage RAVEN_HOME outside workdir, start container-wide OOM guard as root, & launch Raven-Code
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in RAVEN_CODE_SWITCHES.items())
+        wrapper_export = f" MT2_PYTHON_WRAPPER={py_bin}" if py_exec != raw_py_bin else ""
         cond_line = ACTIVATE_TESTBED if benchmark == "swe_verified" else ""
         uid_gid = f"{who.get('UID', '0')}:{who.get('GID', '0')}"
         box.run(
@@ -1336,7 +1355,7 @@ def run_coding_task_docker(
             f"{cond_line}"
             f"{py_bin} -c 'import json, os; open(\"/var/lib/raven-home/image-env.json\", \"w\").write("
             "json.dumps({\"env\": {k: v for k, v in os.environ.items() if k not in (\"SHLVL\", \"_\", \"PWD\", \"OLDPWD\")}}))'\n"
-            f"export {exports} RAVEN_HOME=/var/lib/raven-home/.raven CODE_STATE_ROOT=/var/lib/raven-home/state "
+            f"export {exports}{wrapper_export} RAVEN_HOME=/var/lib/raven-home/.raven CODE_STATE_ROOT=/var/lib/raven-home/state "
             f"RC_IMAGE_ENV_FILE=/var/lib/raven-home/image-env.json PYTHONPATH={shlex.quote(py_hook_path)}\n"
             'MSG="$(cat /var/lib/raven-home/.raven/message-1.txt)"; rm -f /var/lib/raven-home/.raven/message-1.txt\n'
             f'{py_bin} /opt/raven/agents/raven-code/run.py --config /var/lib/raven-home/code-config.json '
@@ -1348,13 +1367,13 @@ def run_coding_task_docker(
 
         # 5. Reap OOM guard & Raven agent processes (preserving background services started via run_in_background!)
         box.run(
-            f"cp /tmp/.rc-oom-guard.json /control/oom_guard.json 2>/dev/null; "
-            f"pkill -9 -f '/control/oom_guard.py'; "
-            f"pkill -9 -f '/opt/raven/agents/raven-code/run.py'; "
-            f"pkill -9 -f '{py_bin} -m raven agent'; "
-            f"cp -r /var/lib/raven-home/.raven /control/raven_home 2>/dev/null; "
-            f"cp -r /var/lib/raven-home/state /control/raven_state 2>/dev/null; "
-            f"chmod -R a+rwX /control 2>/dev/null; true",
+            "cp /tmp/.rc-oom-guard.json /control/oom_guard.json 2>/dev/null; "
+            "pkill -9 -f '/control/oom_guard.py'; "
+            "pkill -9 -f '/opt/raven/agents/raven-code/run.py'; "
+            "pkill -9 -f ' -m raven agent'; "
+            "cp -r /var/lib/raven-home/.raven /control/raven_home 2>/dev/null; "
+            "cp -r /var/lib/raven-home/state /control/raven_state 2>/dev/null; "
+            "chmod -R a+rwX /control 2>/dev/null; true",
             timeout_s=120,
             user="0",
         )
