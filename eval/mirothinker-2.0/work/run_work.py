@@ -427,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--benchmark", required=True, choices=["gdpval", "jobbench", "workspace_bench_lite"])
     ap.add_argument("--data", "--dataset-dir", dest="data", required=True, help="Root directory of the benchmark dataset")
     ap.add_argument("--output-dir", required=True, help="Run output directory (resumable)")
-    ap.add_argument("--execution-mode", choices=["docker", "local"], default="docker")
+    ap.add_argument("--execution-mode", choices=["docker", "local"], default=os.environ.get("WORK_EXECUTION_MODE", "docker"))
     ap.add_argument("--docker-image", default=os.environ.get("WORK_DOCKER_IMAGE", "mirothinker2-raven-work:latest"))
     ap.add_argument("--raven-root", default=os.environ.get("RAVEN_ROOT"))
     ap.add_argument("--api-base", default=os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1"))

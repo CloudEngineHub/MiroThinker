@@ -24,6 +24,10 @@ general = [
 ]
 work = [
     "pyarrow>=14.0.0",
+    "openpyxl>=3.1.0",
+    "python-docx>=1.1.0",
+    "python-pptx>=0.6.23",
+    "pymupdf>=1.24.0",
 ]
 coding = [
     "pyarrow>=14.0.0",

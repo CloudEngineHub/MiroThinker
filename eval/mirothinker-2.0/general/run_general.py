@@ -107,9 +107,8 @@ HF_DEFAULT_SOURCES: dict[str, dict[str, str]] = {
         "revision": "5ba04ec",
     },
     "ifbench": {
-        "repo_id": "allenai/IFBench",
+        "url": "https://raw.githubusercontent.com/allenai/IFBench/8a66c06/data/IFBench_test.jsonl",
         "filename": "data/IFBench_test.jsonl",
-        "revision": "8a66c06",
     },
     "aa_lcr": {
         "repo_id": "ArtificialAnalysis/AA-LCR",
@@ -148,6 +147,16 @@ def resolve_default_files(benchmark: str, data_path: str | None) -> tuple[str, s
         return data_file, docs_file
 
     spec = HF_DEFAULT_SOURCES[benchmark]
+    if "url" in spec:
+        import urllib.request
+
+        cache_dir = Path.home() / ".cache" / "mirothinker2-eval"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dest = cache_dir / Path(spec["filename"]).name
+        if not dest.is_file():
+            urllib.request.urlretrieve(spec["url"], dest)
+        return str(dest), docs_file
+
     from huggingface_hub import hf_hub_download
 
     resolved_data = data_file or hf_hub_download(

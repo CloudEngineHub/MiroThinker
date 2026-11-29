@@ -40,7 +40,7 @@ python run.py \
   --output-dir runs/jobbench
 ```
 
-To fit GDPval Elo ratings from a JSONL file of pairwise judge verdicts:
+To fit GDPval Elo ratings from a JSONL file of pairwise judge verdicts (default anchors: `qwen3.6-35b-a3b` and `qwen3.8-27b-medium`, customizable via `--pool`):
 
 ```bash
 python work/gdpval_elo/pairwise.py fit \

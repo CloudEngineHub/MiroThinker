@@ -30,6 +30,7 @@ uv pip install -e ".[general,work,coding,dev]"
 
 # Required for agentic evaluations (Coding, Work, and Deep research):
 git clone -b feat/mirothinker2_harness https://github.com/EverMind-AI/Raven.git /path/to/Raven
+(cd /path/to/Raven && uv sync --python 3.12)
 export RAVEN_ROOT=/path/to/Raven
 ```
 

@@ -66,7 +66,11 @@ class IFBench(SampledBenchmark):
             try:
                 nltk.data.find(resource)
             except LookupError:
-                missing.append(resource)
+                nltk.download(resource.split("/", 1)[1], quiet=True)
+                try:
+                    nltk.data.find(resource)
+                except LookupError:
+                    missing.append(resource)
         if missing:
             raise ValueError(
                 f"{self.name}: missing NLTK resources {missing} (search path {nltk.data.path}); "

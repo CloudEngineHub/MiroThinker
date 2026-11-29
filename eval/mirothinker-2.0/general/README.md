@@ -9,7 +9,7 @@ Single-turn evaluations without tools or system prompts, following [OpenCompass]
 | `aime2026` | [`MathArena/aime_2026`](https://huggingface.co/datasets/MathArena/aime_2026) | 30 | 8 | `math-verify` + `\boxed{}` equivalence |
 | `hmmt_feb2026` | [`MathArena/hmmt_feb_2026`](https://huggingface.co/datasets/MathArena/hmmt_feb_2026) | 33 | 8 | `math-verify` + `\boxed{}` equivalence |
 | `gpqa_diamond` | [`Idavidrein/gpqa`](https://huggingface.co/datasets/Idavidrein/gpqa) (`gpqa_diamond.csv`) | 198 | 4 | Exact option match (`A`–`D`) |
-| `ifbench` | [`allenai/IFBench`](https://huggingface.co/datasets/allenai/IFBench) | 294 | 4 | Official instruction checkers |
+| `ifbench` | [`allenai/IFBench`](https://github.com/allenai/IFBench) | 294 | 4 | Official instruction checkers |
 | `aa_lcr` | [`ArtificialAnalysis/AA-LCR`](https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR) | 100 | 4 | Official equality LLM judge |
 | `mmlu_pro` | [`TIGER-Lab/MMLU-Pro`](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) | 12,032 | 1 | Exact option match (`A`–`J`) |
 
