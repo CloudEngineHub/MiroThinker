@@ -63,6 +63,7 @@ def run_batch(
     max_attempts: int = 3,
     only_grade: bool = False,
     only_generate: bool = False,
+    regrade: bool = False,
     pipeline_grade: bool = False,
     on_task_complete: Callable[[EvalTask], Any] | None = None,
     max_consecutive_infra_failures: int = 8,
@@ -148,7 +149,7 @@ def run_batch(
         meta = read_json(tdir / "_meta.json")
         if not generation_done(meta):
             return {"task_id": task.task_id, "graded_ok": False, "score": None, "reason": "generation_incomplete"}
-        cached = read_json(tdir / "_grade.json")
+        cached = None if regrade else read_json(tdir / "_grade.json")
         if cached and cached.get("graded_ok"):
             return cached
         grade_dir = tdir / "grading"

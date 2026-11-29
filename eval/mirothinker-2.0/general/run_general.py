@@ -195,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--samples", type=int, default=None, help="Override runs k per question (avg@k)")
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
+    ap.add_argument("--regrade", action="store_true")
     args = ap.parse_args(argv)
 
     cls = BENCHMARKS[args.benchmark]
@@ -209,12 +210,19 @@ def main(argv: list[str] | None = None) -> int:
 
     judge_cfg: dict = {}
     if args.benchmark == "aa_lcr":
+        judge_model = os.environ.get("JUDGE_MODEL", "gpt-5.6-luna")
+        is_gpt5 = judge_model.lower().startswith("gpt-5")
+        raw_temp = os.environ.get("JUDGE_TEMPERATURE")
+        judge_temp = float(raw_temp) if raw_temp is not None and raw_temp != "" else (1.0 if is_gpt5 else 0.0)
+        raw_effort = os.environ.get("JUDGE_REASONING_EFFORT")
+        effort = raw_effort.strip() if raw_effort is not None else ("medium" if is_gpt5 else "")
         judge_cfg = {
             "api_base": os.environ.get("JUDGE_API_BASE") or os.environ.get("OPENAI_BASE_URL"),
             "api_key": os.environ.get("JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "",
-            "model": os.environ.get("JUDGE_MODEL", "gpt-5.6-luna"),
-            "temperature": 0.0,
-            "max_tokens": 16384,
+            "model": judge_model,
+            "temperature": judge_temp,
+            "max_tokens": int(os.environ.get("JUDGE_MAX_TOKENS", "16384")),
+            "extra_body": {"reasoning_effort": effort} if effort else {},
         }
 
     bench = cls(params=params, judge=judge_cfg, dry_run=args.only_generate)
@@ -253,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         max_attempts=3,
         only_grade=args.only_grade,
         only_generate=args.only_generate,
+        regrade=args.regrade,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

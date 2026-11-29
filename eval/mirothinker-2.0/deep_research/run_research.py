@@ -626,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
+    ap.add_argument("--regrade", action="store_true")
     args = ap.parse_args(argv)
 
     raven_root = Path(args.raven_root).expanduser().resolve()
@@ -684,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         max_attempts=3,
         only_grade=args.only_grade,
         only_generate=args.only_generate,
+        regrade=args.regrade,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

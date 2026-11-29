@@ -1027,6 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task-ids", default="", help="Optional comma-separated task IDs")
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
+    ap.add_argument("--regrade", action="store_true")
     args = ap.parse_args(argv)
 
     raven_root = Path(args.raven_root).expanduser().resolve()
@@ -1152,6 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
         grade_concurrency=args.concurrency,
         only_generate=args.only_generate,
         only_grade=args.only_grade,
+        regrade=args.regrade,
         pipeline_grade=True,
         on_task_complete=image_leases.release_task,
     )

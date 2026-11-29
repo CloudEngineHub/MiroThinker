@@ -370,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
+    ap.add_argument("--regrade", action="store_true")
     args = ap.parse_args(argv)
 
     dataset_dir = Path(args.data).expanduser().resolve()
@@ -450,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
         concurrency=args.concurrency,
         only_generate=only_gen,
         only_grade=args.only_grade,
+        regrade=args.regrade,
     )
     write_json(Path(args.output_dir) / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

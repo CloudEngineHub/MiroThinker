@@ -101,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=None, help="Evaluate only the first N tasks")
     ap.add_argument("--only-generate", action="store_true", help="Run generation only without grading")
     ap.add_argument("--only-grade", action="store_true", help="Grade an existing output directory")
+    ap.add_argument("--regrade", action="store_true", help="Re-evaluate existing _grade.json results during grading")
     args = ap.parse_args(argv)
 
     if args.list:
@@ -137,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         forwarded.append("--only-generate")
     if args.only_grade:
         forwarded.append("--only-grade")
+    if args.regrade:
+        forwarded.append("--regrade")
 
     if domain == "general":
         from general.run_general import main as domain_main

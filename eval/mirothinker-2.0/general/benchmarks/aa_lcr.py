@@ -154,12 +154,13 @@ class AaLcr(SampledBenchmark):
     default_max_tokens = 32768
 
     def __init__(self, params: dict[str, Any], judge: dict[str, Any] | None = None, dry_run: bool = False):
-        default_judge = {
+        default_judge: dict[str, Any] = {
             "model": "gpt-5.6-luna",
-            "temperature": 0.0,
+            "temperature": 1.0,
             "max_tokens": 16384,
+            "extra_body": {"reasoning_effort": "medium"},
             "timeout_s": 900,
-            "attempts": 3,
+            "attempts": 5,
         }
         merged_judge = {**default_judge, **(judge or {})}
         super().__init__(params, merged_judge, dry_run=dry_run)
