@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
+import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -165,10 +168,57 @@ def aggregate_multi_run_summaries(
         "runs": per_run,
     }
     out_root.mkdir(parents=True, exist_ok=True)
-    tmp = out_root / "summary.json.tmp"
+    tmp = out_root / f".summary.{os.getpid()}.{uuid.uuid4().hex[:8]}.json.tmp"
     tmp.write_text(json.dumps(agg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(out_root / "summary.json")
     return agg
+
+
+def parse_run_indices(raw: str | None, num_runs: int) -> list[int]:
+    """Parse `--run-indices` (e.g. `1,3` or `2-5`) within `1..num_runs`."""
+    if not raw or not raw.strip():
+        return list(range(1, num_runs + 1))
+    selected: list[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            try:
+                lo, hi = int(lo_s), int(hi_s)
+            except ValueError as exc:
+                raise SystemExit(f"Invalid --run-indices range {tok!r}") from exc
+            if lo < 1 or hi < lo or hi > num_runs:
+                raise SystemExit(f"--run-indices range {tok!r} out of bounds 1..{num_runs}")
+            selected.extend(range(lo, hi + 1))
+        else:
+            try:
+                idx = int(tok)
+            except ValueError as exc:
+                raise SystemExit(f"Invalid --run-indices entry {tok!r}") from exc
+            if idx < 1 or idx > num_runs:
+                raise SystemExit(f"--run-indices {idx} out of bounds 1..{num_runs}")
+            selected.append(idx)
+    deduped = list(dict.fromkeys(selected))
+    if not deduped:
+        raise SystemExit("--run-indices resolved to an empty run list")
+    return deduped
+
+
+def resolve_parallel_runs(raw: str | None, count: int) -> int:
+    if raw is None or not str(raw).strip():
+        return 1
+    tok = str(raw).strip().lower()
+    if tok in ("auto", "all", "max"):
+        return max(1, count)
+    try:
+        n = int(tok)
+    except ValueError as exc:
+        raise SystemExit(f"--parallel-runs must be a positive integer or 'auto', got {raw!r}") from exc
+    if n < 1:
+        raise SystemExit(f"--parallel-runs must be >= 1, got {n}")
+    return n
 
 
 def print_benchmarks() -> None:
@@ -180,6 +230,16 @@ def print_benchmarks() -> None:
             print(f"[{domain}]")
             current_domain = domain
         print(f"  {bench:<22} {desc}")
+
+
+def _domain_script(domain: str) -> Path:
+    if domain == "general":
+        return ROOT / "general" / "run_general.py"
+    if domain == "deep_research":
+        return ROOT / "deep_research" / "run_research.py"
+    if domain == "work":
+        return ROOT / "work" / "run_work.py"
+    return ROOT / "coding" / "run_coding.py"
 
 
 def _domain_entrypoint(domain: str):
@@ -227,6 +287,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Number of independent runs k for avg@k (positive integer or 'auto' for protocol default)",
     )
+    ap.add_argument(
+        "--parallel-runs",
+        default=None,
+        help="Execute up to P independent run_<i> rounds concurrently via isolated worker processes ('auto' = all)",
+    )
+    ap.add_argument(
+        "--run-indices",
+        default=None,
+        help="Optional subset of 1..num_runs to execute on this worker (e.g. '1,2' or '2-5' for multi-host sharding)",
+    )
+    ap.add_argument(
+        "--task-ids",
+        default=None,
+        help="Optional comma-separated task IDs or @/path/to/tasks.txt (forwarded to Coding runner)",
+    )
     ap.add_argument("--limit", type=int, default=None, help="Evaluate only the first N tasks")
     ap.add_argument("--only-generate", action="store_true", help="Run generation only without grading")
     ap.add_argument("--only-grade", action="store_true", help="Grade an existing output directory")
@@ -265,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
             fwd += ["--concurrency", str(args.concurrency)]
         if args.limit is not None:
             fwd += ["--limit", str(args.limit)]
+        if args.task_ids and domain == "coding":
+            fwd += ["--task-ids", args.task_ids]
         if domain == "general" and num_runs is not None:
             fwd += ["--samples", str(num_runs)]
         if args.only_generate:
@@ -289,7 +366,41 @@ def main(argv: list[str] | None = None) -> int:
             num_runs = max(existing_runs)
 
     if domain != "general" and num_runs is not None and num_runs > 1:
-        for idx in range(1, num_runs + 1):
+        indices = parse_run_indices(args.run_indices, num_runs)
+        par_runs = resolve_parallel_runs(args.parallel_runs, len(indices))
+        if par_runs > 1 and len(indices) > 1:
+            script = _domain_script(domain)
+
+            def _exec_run_subproc(idx: int) -> tuple[int, int]:
+                rdir = out_path / f"run_{idx}"
+                rdir.mkdir(parents=True, exist_ok=True)
+                dlog = rdir / "driver.log"
+                print(f"=== [{benchmark}] Launching parallel Run {idx}/{num_runs} -> {rdir} (log: {dlog}) ===", flush=True)
+                child_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+                with dlog.open("ab") as lf:
+                    proc = subprocess.run(
+                        [sys.executable, str(script), *_build_forwarded(str(rdir))],
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        env=child_env,
+                    )
+                print(f"=== [{benchmark}] Finished Run {idx}/{num_runs} (rc={proc.returncode}) ===", flush=True)
+                return idx, proc.returncode
+
+            rcs: dict[int, int] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=par_runs) as ex:
+                futs = [ex.submit(_exec_run_subproc, idx) for idx in indices]
+                for fut in concurrent.futures.as_completed(futs):
+                    idx, rc = fut.result()
+                    rcs[idx] = rc
+            agg = aggregate_multi_run_summaries(benchmark, domain, out_path, num_runs)
+            print(json.dumps(agg, ensure_ascii=False, indent=2))
+            for idx in indices:
+                if rcs.get(idx, 1) != 0:
+                    return rcs[idx]
+            return 0
+
+        for idx in indices:
             rdir = out_path / f"run_{idx}"
             print(f"=== [{benchmark}] Run {idx}/{num_runs} -> {rdir} ===", flush=True)
             rc = domain_main(_build_forwarded(str(rdir)))

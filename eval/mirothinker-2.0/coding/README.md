@@ -20,12 +20,13 @@ Prerequisites: Docker and a local checkout of [Raven](https://github.com/EverMin
 export RAVEN_ROOT=/path/to/Raven
 cd eval/mirothinker-2.0
 
-# Terminal-Bench 2.1 (pass --num-runs 5 or --num-runs auto to run and aggregate all 5 runs for avg@5)
+# Terminal-Bench 2.1 (pass --num-runs auto --parallel-runs auto to run and aggregate all 5 runs in parallel)
 python run.py \
   --benchmark terminal_bench_2_1 \
   --data /path/to/terminal-bench-2.1 \
   --model miromind-ai/MiroThinker-2.0-preview \
   --api-base http://localhost:8000/v1 \
+  --num-runs auto \
   --output-dir runs/terminal_bench_2_1
 
 # SWE-bench Pro v2.0.0
@@ -70,4 +71,4 @@ python -m coding.egress_proxy.leakrules build-identity /path/to/terminal-bench-2
 
 ## Offline Image Archives & Disk Lifecycle
 
-Full Coding benchmarks span hundreds of gigabytes of task images (89 in Terminal-Bench 2.1, 500 in SWE-bench Verified, 642 in SWE-bench Pro). Set `IMAGE_ARCHIVES=/path/to/tars` (colon-separated directories) to load pre-saved `.tar` / `.tar.gz` task images offline across any of the three Coding benchmarks before falling back to `docker pull`. When pulling from remote registries (Docker Hub or `ghcr.io`), you can optionally configure `DOCKER_REGISTRY_MIRROR` (either a universal prefix mirror such as `m.daocloud.io`, a registry subdomain mirror such as `ghcr.m.daocloud.io`, or per-registry mappings such as `ghcr.io=ghcr.m.daocloud.io,docker.io=docker.m.daocloud.io`) and `MT2_IMAGE_PULL_CONCURRENCY` (default `2`). `run_coding.py` pipelines per-task generation and grading and automatically removes each task image once no unfinished task or container references it, bounding local Docker disk usage to `O(concurrency)` (set `MT2_CLEANUP_TASK_IMAGES=0` to retain images across runs).
+Full Coding benchmarks span hundreds of gigabytes of task images (89 in Terminal-Bench 2.1, 500 in SWE-bench Verified, 642 in SWE-bench Pro). Set `IMAGE_ARCHIVES=/path/to/tars` (colon-separated directories) to load pre-saved `.tar` / `.tar.gz` task images offline across any of the three Coding benchmarks before falling back to `docker pull`, or set `OCI_IMAGE_PINS=/path/to/pins.json` together with `OCI_BLOB_DIRS=/path/to/registry/v2:/path/to/blobs` to stream digest-verified images directly from an OCI / Docker Registry v2 blob store. When pulling from remote registries (Docker Hub or `ghcr.io`), you can optionally configure `DOCKER_REGISTRY_MIRROR` (either a universal prefix mirror such as `m.daocloud.io`, a registry subdomain mirror such as `ghcr.m.daocloud.io`, or per-registry mappings such as `ghcr.io=ghcr.m.daocloud.io,docker.io=docker.m.daocloud.io`) and `MT2_IMAGE_PULL_CONCURRENCY` (default `2`). Tasks are dispatched Longest-Processing-Time-First (`MT2_TASK_ORDER=lpt`, or pass `--task-ids @tasks.txt` to enforce an explicit order), and multi-run evaluations support `--parallel-runs <P|auto>` as well as multi-host sharding via `--run-indices <1..k>` on a shared `--output-dir`. `run_coding.py` pipelines per-task generation and grading and automatically removes each task image once no unfinished task or container references it, bounding local Docker disk usage to `O(concurrency)` (set `MT2_CLEANUP_TASK_IMAGES=0` to retain images across runs).

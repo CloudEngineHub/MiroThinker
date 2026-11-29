@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import fcntl
 import gzip
+import hashlib
+import io
 import json
 import os
 import re
@@ -13,6 +17,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import tomllib
@@ -74,16 +80,17 @@ class TaskImageLeaseManager:
 
     @staticmethod
     def _default_rmi(image: str) -> bool:
-        ps = subprocess.run(
-            ["docker", "ps", "-a", "-q", "--filter", f"ancestor={image}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if ps.returncode != 0 or ps.stdout.strip():
-            return False
-        rm = subprocess.run(["docker", "image", "rm", image], capture_output=True, text=True, timeout=120)
-        return rm.returncode == 0
+        with _host_image_lock(image):
+            ps = subprocess.run(
+                ["docker", "ps", "-a", "-q", "--filter", f"ancestor={image}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if ps.returncode != 0 or ps.stdout.strip():
+                return False
+            rm = subprocess.run(["docker", "image", "rm", image], capture_output=True, text=True, timeout=120)
+            return rm.returncode == 0
 
     def bind(self, task_id: str, image: str) -> None:
         img = (image or "").strip()
@@ -271,16 +278,64 @@ def _parse_memory_mb(env: dict[str, Any], default_mb: int = 2048) -> int:
     return default_mb
 
 
-def load_terminal_bench_tasks(tasks_dir: Path, limit: int | None = None, task_ids: set[str] | None = None) -> list[EvalTask]:
+def parse_task_ids_spec(spec: str | None) -> list[str] | None:
+    """Parse comma-separated task IDs or `@/path/to/tasks.txt` while preserving caller order."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        text = Path(raw[1:]).expanduser().read_text(encoding="utf-8")
+        tokens: list[str] = []
+        for line in text.splitlines():
+            clean = line.split("#", 1)[0].strip()
+            if clean:
+                tokens.extend(tok for tok in re.split(r"[\s,]+", clean) if tok)
+    else:
+        tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    ordered = list(dict.fromkeys(tokens))
+    return ordered or None
+
+
+def _order_coding_tasks(
+    tasks: list[EvalTask],
+    task_ids: set[str] | list[str] | tuple[str, ...] | None,
+) -> list[EvalTask]:
+    if isinstance(task_ids, (list, tuple)):
+        rank = {tid: idx for idx, tid in enumerate(task_ids)}
+        return sorted(tasks, key=lambda t: (rank.get(t.task_id, len(rank)), t.task_id))
+    mode = os.environ.get("MT2_TASK_ORDER", "lpt").strip().lower()
+    if mode in ("alpha", "alphabetical", "id"):
+        return sorted(tasks, key=lambda t: t.task_id)
+    return sorted(
+        tasks,
+        key=lambda t: (
+            -float(t.meta.get("agent_timeout_s", 0.0)),
+            -float(t.meta.get("verifier_timeout_s", 0.0)),
+            -int(t.meta.get("memory_mb", 0)),
+            t.task_id,
+        ),
+    )
+
+
+def load_terminal_bench_tasks(
+    tasks_dir: Path,
+    limit: int | None = None,
+    task_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> list[EvalTask]:
     dirs = sorted(p for p in tasks_dir.iterdir() if p.is_dir() and (p / "task.toml").is_file())
     if task_ids:
-        dirs = [p for p in dirs if p.name in task_ids]
+        id_set = set(task_ids)
+        dirs = [p for p in dirs if p.name in id_set]
+        if isinstance(task_ids, (list, tuple)):
+            rank = {tid: idx for idx, tid in enumerate(task_ids)}
+            dirs = sorted(dirs, key=lambda p: (rank.get(p.name, len(rank)), p.name))
     if limit:
         dirs = dirs[:limit]
     tasks: list[EvalTask] = []
     for tdir in dirs:
         cfg = tomllib.loads((tdir / "task.toml").read_text(encoding="utf-8"))
         env = cfg.get("environment") or {}
+        agent_cfg = cfg.get("agent") or {}
         verifier = cfg.get("verifier") or {}
         v_mult = float(os.environ.get("TB21_VERIFIER_TIMEOUT_MULTIPLIER", "2.0"))
         storage_mb = _parse_memory_mb({"memory_mb": env.get("storage_mb", 10240)}, 10240)
@@ -295,24 +350,35 @@ def load_terminal_bench_tasks(tasks_dir: Path, limit: int | None = None, task_id
                     "memory_mb": _parse_memory_mb(env, 2048),
                     "storage_mb": storage_mb,
                     "allow_internet": bool(env.get("allow_internet", True)),
+                    "agent_timeout_s": float(agent_cfg.get("timeout_sec", 900)),
                     "verifier_timeout_s": float(verifier.get("timeout_sec", 900)) * v_mult,
                 },
             )
         )
-    return tasks
+    return _order_coding_tasks(tasks, task_ids)
 
 
-def load_swe_pro_v2_tasks(release_dir: Path, limit: int | None = None, task_ids: set[str] | None = None) -> list[EvalTask]:
+def load_swe_pro_v2_tasks(
+    release_dir: Path,
+    limit: int | None = None,
+    task_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> list[EvalTask]:
     troot = release_dir / "tasks" if (release_dir / "tasks").is_dir() else release_dir
     dirs = sorted(p for p in troot.iterdir() if p.is_dir() and (p / "task.toml").is_file())
     if task_ids:
-        dirs = [p for p in dirs if p.name in task_ids]
+        id_set = set(task_ids)
+        dirs = [p for p in dirs if p.name in id_set]
+        if isinstance(task_ids, (list, tuple)):
+            rank = {tid: idx for idx, tid in enumerate(task_ids)}
+            dirs = sorted(dirs, key=lambda p: (rank.get(p.name, len(rank)), p.name))
     if limit:
         dirs = dirs[:limit]
     tasks: list[EvalTask] = []
     for tdir in dirs:
         cfg = tomllib.loads((tdir / "task.toml").read_text(encoding="utf-8"))
         env = cfg.get("environment") or {}
+        agent_cfg = cfg.get("agent") or {}
+        verifier = cfg.get("verifier") or {}
         tasks.append(
             EvalTask(
                 task_id=tdir.name,
@@ -323,14 +389,18 @@ def load_swe_pro_v2_tasks(release_dir: Path, limit: int | None = None, task_ids:
                     "workdir": str(env.get("workdir") or "/app"),
                     "cpus": float(env.get("cpus", 1)),
                     "memory_mb": _parse_memory_mb(env, 4096),
+                    "agent_timeout_s": float(agent_cfg.get("timeout_sec", 3000)),
+                    "verifier_timeout_s": float(verifier.get("timeout_sec", 1800)),
                 },
             )
         )
-    return tasks
+    return _order_coding_tasks(tasks, task_ids)
 
 
 def load_swe_verified_tasks(
-    dataset_path: Path, limit: int | None = None, task_ids: set[str] | None = None
+    dataset_path: Path,
+    limit: int | None = None,
+    task_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[list[EvalTask], dict[str, dict[str, Any]]]:
     if dataset_path.suffix == ".parquet":
         import pyarrow.parquet as pq
@@ -342,7 +412,11 @@ def load_swe_verified_tasks(
         rows = json.loads(dataset_path.read_text(encoding="utf-8"))
     rows = sorted(rows, key=lambda r: r["instance_id"])
     if task_ids:
-        rows = [r for r in rows if r["instance_id"] in task_ids]
+        id_set = set(task_ids)
+        rows = [r for r in rows if r["instance_id"] in id_set]
+        if isinstance(task_ids, (list, tuple)):
+            rank = {tid: idx for idx, tid in enumerate(task_ids)}
+            rows = sorted(rows, key=lambda r: (rank.get(r["instance_id"], len(rank)), r["instance_id"]))
     if limit:
         rows = rows[:limit]
     tasks: list[EvalTask] = []
@@ -365,12 +439,43 @@ def load_swe_verified_tasks(
                 },
             )
         )
-    return tasks, by_id
+    return _order_coding_tasks(tasks, task_ids), by_id
 
 
 _IMAGE_LOAD_LOCKS: dict[str, threading.Lock] = {}
 _IMAGE_LOAD_GUARD = threading.Lock()
 _IMAGE_PULL_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get("MT2_IMAGE_PULL_CONCURRENCY", "2"))))
+_OCI_PINS_CACHE: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+_OCI_PINS_GUARD = threading.Lock()
+_OCI_INDEX_TYPES = (
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.index.v1+json",
+)
+
+
+@contextlib.contextmanager
+def _host_image_lock(key: str):
+    """Serialize per-image Docker daemon load/pull/rmi calls across threads and OS processes on a host."""
+    with _IMAGE_LOAD_GUARD:
+        tlock = _IMAGE_LOAD_LOCKS.setdefault(key, threading.Lock())
+    with tlock:
+        digest = hashlib.sha1(key.encode("utf-8", errors="replace")).hexdigest()[:16]
+        lock_path = Path(tempfile.gettempdir()) / f".mt2-imglock-{digest}.lock"
+        fh = None
+        try:
+            fh = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        try:
+            yield
+        finally:
+            if fh is not None:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                fh.close()
 
 
 def _strip_scheme(host_or_url: str) -> str:
@@ -524,8 +629,11 @@ def _load_docker_archive(tar_path: Path) -> tuple[str | None, str | None]:
         with gzip.open(tar_path, "rb") as gz_in:
             proc = subprocess.Popen(["docker", "load"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             assert proc.stdin is not None
-            shutil.copyfileobj(gz_in, proc.stdin)
-            proc.stdin.close()
+            try:
+                shutil.copyfileobj(gz_in, proc.stdin)
+            finally:
+                proc.stdin.close()
+                proc.stdin = None
             out_b, err_b = proc.communicate(timeout=900)
             if proc.returncode != 0:
                 raise RuntimeError(f"docker load {tar_path} failed: {err_b.decode(errors='replace')[-300:]}")
@@ -542,22 +650,180 @@ def _load_docker_archive(tar_path: Path) -> tuple[str | None, str | None]:
     return loaded_ref, loaded_id
 
 
+def _locate_oci_blob(digest: str, roots: list[Path]) -> Path | None:
+    if ":" not in digest:
+        return None
+    algo, hexd = digest.split(":", 1)
+    if not algo or len(hexd) < 4:
+        return None
+    for root in roots:
+        for cand in (
+            root / "blobs" / algo / hexd[:2] / hexd / "data",
+            root / algo / hexd[:2] / hexd / "data",
+            root / "blobs" / algo / hexd,
+            root / algo / hexd,
+        ):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _get_oci_pins(pins_file: str) -> dict[str, dict[str, Any]]:
+    p = Path(pins_file).expanduser().resolve()
+    if not p.is_file():
+        return {}
+    key = (str(p), int(p.stat().st_mtime_ns))
+    with _OCI_PINS_GUARD:
+        cached = _OCI_PINS_CACHE.get(key)
+        if cached is not None:
+            return cached
+        data = json.loads(p.read_text(encoding="utf-8"))
+        _OCI_PINS_CACHE.clear()
+        _OCI_PINS_CACHE[key] = data
+        return data
+
+
+def _load_oci_pinned_image(
+    task_id: str,
+    target_img: str,
+    pins_file: str,
+    blob_dirs: str,
+) -> tuple[str | None, str | None] | None:
+    """Assemble and `docker load` a digest-pinned image from standard OCI / Docker Registry v2 blob stores."""
+    if not pins_file or not blob_dirs:
+        return None
+    roots = [Path(d.strip()).expanduser() for d in blob_dirs.split(":") if d.strip()]
+    if not roots:
+        return None
+    pins = _get_oci_pins(pins_file)
+    pin = pins.get(task_id) or (pins.get(target_img) if target_img else None)
+    if not isinstance(pin, dict) or not pin.get("manifest") or not pin.get("config"):
+        return None
+
+    man_digest = str(pin["manifest"])
+    cfg_digest = str(pin["config"])
+    man_path = _locate_oci_blob(man_digest, roots)
+    if man_path is None:
+        return None
+    man_bytes = man_path.read_bytes()
+    man_algo, _ = man_digest.split(":", 1)
+    if f"{man_algo}:{hashlib.new(man_algo, man_bytes).hexdigest()}" != man_digest:
+        raise RuntimeError(f"OCI manifest digest mismatch at {man_path} for {task_id}")
+    man = json.loads(man_bytes)
+    if man.get("mediaType") in _OCI_INDEX_TYPES or "manifests" in man:
+        return None
+    if (man.get("config") or {}).get("digest") != cfg_digest:
+        raise RuntimeError(f"OCI config digest mismatch in manifest for {task_id}")
+    layers = man.get("layers") or []
+    if _locate_oci_blob(cfg_digest, roots) is None or any(_locate_oci_blob(str(l["digest"]), roots) is None for l in layers):
+        return None
+
+    repo_tag = target_img or str(pin.get("ref") or f"mt2-task/{task_id}:local")
+    chunk_sz = 1 << 20
+
+    def _add_verified_blob(tf: tarfile.TarFile, arc_name: str, digest: str) -> None:
+        src_path = _locate_oci_blob(digest, roots)
+        if src_path is None:
+            raise FileNotFoundError(digest)
+        algo, _ = digest.split(":", 1)
+        h = hashlib.new(algo)
+        info = tarfile.TarInfo(arc_name)
+        info.size = src_path.stat().st_size
+
+        class _CheckedReader(io.RawIOBase):
+            def __init__(self, fh):
+                self._fh = fh
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, b) -> int:
+                n = self._fh.readinto(b)
+                if n:
+                    h.update(memoryview(b)[:n])
+                return n
+
+        with src_path.open("rb") as fh:
+            tf.addfile(info, io.BufferedReader(_CheckedReader(fh), chunk_sz))
+        if f"{algo}:{h.hexdigest()}" != digest:
+            raise RuntimeError(f"OCI blob digest mismatch at {src_path}: expected {digest}")
+
+    proc = subprocess.Popen(["docker", "load"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    stream_err: Exception | None = None
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+            cfg_hex = cfg_digest.split(":", 1)[1]
+            _add_verified_blob(tf, f"{cfg_hex}.json", cfg_digest)
+            layer_names: list[str] = []
+            for layer in layers:
+                ldigest = str(layer["digest"])
+                lhex = ldigest.split(":", 1)[1]
+                mt = str(layer.get("mediaType") or "")
+                ext = ".tar.zst" if "zstd" in mt else ".tar" if mt.endswith(".tar") else ".tar.gz"
+                lname = f"{lhex}{ext}"
+                layer_names.append(lname)
+                _add_verified_blob(tf, lname, ldigest)
+            manifest_payload = json.dumps(
+                [{"Config": f"{cfg_hex}.json", "RepoTags": [repo_tag], "Layers": layer_names}]
+            ).encode("utf-8")
+            minfo = tarfile.TarInfo("manifest.json")
+            minfo.size = len(manifest_payload)
+            tf.addfile(minfo, io.BytesIO(manifest_payload))
+    except Exception as exc:  # noqa: BLE001
+        stream_err = exc
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.stdin = None
+    out_b, err_b = proc.communicate(timeout=900)
+    if stream_err is not None:
+        raise RuntimeError(f"OCI blob stream for {task_id} failed: {stream_err}") from stream_err
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker load (OCI pin {task_id}) failed: {err_b.decode(errors='replace')[-300:]}")
+    stdout = out_b.decode(errors="replace")
+    loaded_ref = loaded_id = None
+    for line in stdout.splitlines():
+        if "Loaded image:" in line:
+            loaded_ref = line.split("Loaded image:", 1)[1].strip()
+        elif "Loaded image ID:" in line:
+            loaded_id = line.split("Loaded image ID:", 1)[1].strip()
+    return loaded_ref or repo_tag, loaded_id
+
+
 def ensure_task_image(
     task: EvalTask,
     image_archives: str = "",
     image_leases: TaskImageLeaseManager | None = None,
 ) -> str:
-    """Resolve a task's Docker image across local cache, offline `IMAGE_ARCHIVES`, local Dockerfile, or registry."""
+    """Resolve a task's Docker image across local cache, OCI blob store, `IMAGE_ARCHIVES`, local Dockerfile, or registry."""
     img = str(task.meta.get("docker_image") or "").strip()
     lock_key = img or task.task_id
-    with _IMAGE_LOAD_GUARD:
-        lock = _IMAGE_LOAD_LOCKS.setdefault(lock_key, threading.Lock())
 
-    with lock:
+    with _host_image_lock(lock_key):
         if img and subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0:
             if image_leases is not None:
                 image_leases.bind(task.task_id, img)
             return img
+
+        oci_pins = os.environ.get("OCI_IMAGE_PINS", "").strip()
+        oci_blobs = os.environ.get("OCI_BLOB_DIRS", "").strip()
+        if oci_pins and oci_blobs:
+            oci_loaded = _load_oci_pinned_image(task.task_id, img, oci_pins, oci_blobs)
+            if oci_loaded is not None:
+                loaded_ref, loaded_id = oci_loaded
+                if image_leases is not None and loaded_ref:
+                    image_leases.bind(task.task_id, loaded_ref)
+                target = img or loaded_ref or f"mt2-task/{task.task_id}:local"
+                src = loaded_ref or loaded_id
+                if src and src != target:
+                    if subprocess.run(["docker", "image", "inspect", target], capture_output=True).returncode != 0:
+                        subprocess.run(["docker", "tag", src, target], check=True, capture_output=True)
+                if image_leases is not None:
+                    image_leases.bind(task.task_id, target)
+                return target
 
         candidates = archive_candidates_for_image(img, task.task_id)
         for raw_dir in (image_archives or "").split(":"):
@@ -956,9 +1222,10 @@ def run_coding_task_docker(
             if os.path.isdir(host_glibc_dir):
                 mounts += ["-v", f"{host_glibc_dir}:/opt/host-glibc:ro"]
 
-        run_args = [
+        run_base = [
             "run",
             "-d",
+            "--pull=never",
             "--name",
             cname,
             "--cpus",
@@ -979,12 +1246,18 @@ def run_coding_task_docker(
         ]
         if benchmark == "swe_pro_v2":
             for k, v in SYSCTLS.items():
-                run_args += ["--sysctl", f"{k}={v}"]
+                run_base += ["--sysctl", f"{k}={v}"]
         for k, v in container_env.items():
-            run_args += ["-e", f"{k}={v}"]
-        run_args += [image, "sleep", str(int(wall_s + 3600))]
+            run_base += ["-e", f"{k}={v}"]
+        sleep_tail = ["sleep", str(int(wall_s + 3600))]
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-        proc = subprocess.run(["docker", *run_args], capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(["docker", *run_base, image, *sleep_tail], capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0 and any(
+            tok in (proc.stderr or "") for tok in ("Unable to find image", "No such image")
+        ):
+            image = ensure_task_image(task, image_archives, image_leases=image_leases)
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+            proc = subprocess.run(["docker", *run_base, image, *sleep_tail], capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
             return {
                 "task_id": task.task_id,
@@ -1243,7 +1516,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="miromind-ai/MiroThinker-2.0-preview")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--task-ids", default="", help="Optional comma-separated task IDs")
+    ap.add_argument(
+        "--task-ids",
+        default="",
+        help="Optional comma-separated task IDs or @/path/to/tasks.txt (preserves explicit order)",
+    )
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
     ap.add_argument("--regrade", action="store_true")
@@ -1257,7 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
     dataset_path = Path(args.data).expanduser().resolve()
     if args.benchmark == "terminal_bench_2_1" and (dataset_path / "tasks").is_dir():
         dataset_path = dataset_path / "tasks"
-    selected_ids = {x.strip() for x in args.task_ids.split(",") if x.strip()} or None
+    selected_ids = parse_task_ids_spec(args.task_ids)
     grader_proxy = os.environ.get("GRADER_PROXY") or os.environ.get("HTTPS_PROXY", "")
     grader_python = Path(os.environ.get("SWEBENCH_PYTHON", sys.executable))
 
