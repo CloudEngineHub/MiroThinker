@@ -9,6 +9,7 @@ import time
 KEEP = (
     "/opt/raven",
     "/opt/raven-code",
+    "/var/lib/raven-home/",
     "/control/",
     "/tmp/.wrapper-",
     "/tmp/.harness-",
@@ -18,9 +19,28 @@ STATE = "/tmp/.rc-oom-guard.json"
 SELF = os.getpid()
 
 
-def cmdline(pid: int) -> str:
+def cmd_argv(pid: int) -> list[str]:
     with open(f"/proc/{pid}/cmdline", "rb") as fh:
-        return fh.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        parts = [p.decode(errors="replace") for p in fh.read().split(b"\0")]
+    while parts and not parts[-1]:
+        parts.pop()
+    return parts
+
+
+def is_protected_argv(argv: list[str]) -> bool:
+    """Return True iff `argv` belongs to the Raven harness/launcher/agent or DockerBox wrapper."""
+    if not argv:
+        return False
+    # Strip trailing prompt payload (`--task <msg>` on run.py or `-m <msg>` after `raven agent`)
+    # so prompt text mentioning `/opt/raven` never shields a user-spawned child process.
+    head: list[str] = []
+    for idx, tok in enumerate(argv):
+        if tok == "--task" or (idx >= 3 and tok == "-m"):
+            break
+        head.append(tok)
+    if len(head) >= 4 and head[1:4] == ["-m", "raven", "agent"]:
+        return True
+    return any(any(k in tok for k in KEEP) for tok in head)
 
 
 def oom_kills() -> int | None:
@@ -48,14 +68,19 @@ def main() -> None:
             if pid in (1, SELF):
                 continue
             try:
-                cmd = cmdline(pid)
-                if not cmd:
+                argv = cmd_argv(pid)
+                if not argv:
                     continue
                 path = f"/proc/{pid}/oom_score_adj"
-                if any(k in cmd for k in KEEP):
+                if is_protected_argv(argv):
                     with open(path, encoding="utf-8") as fh:
-                        protected[pid] = int(fh.read())
-                    seen_max[pid] = max(seen_max.get(pid, protected[pid]), protected[pid])
+                        cur_adj = int(fh.read())
+                    if cur_adj > 0:
+                        with open(path, "w", encoding="utf-8") as fh:
+                            fh.write("0")
+                        cur_adj = 0
+                    protected[pid] = cur_adj
+                    seen_max[pid] = max(seen_max.get(pid, cur_adj), cur_adj)
                     continue
                 with open(path, encoding="utf-8") as fh:
                     cur = int(fh.read())
@@ -80,7 +105,7 @@ def main() -> None:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(row, fh)
             os.replace(tmp, STATE)
-        time.sleep(0.5)
+        time.sleep(0.2)
 
 
 if __name__ == "__main__":

@@ -637,6 +637,7 @@ def test_unified_multi_run_aggregation_and_tb21_avg5(tmp_path: Path, monkeypatch
 def test_oom_guard_enabled_unconditionally_across_coding_benchmarks():
     import inspect
     import coding.run_coding as rc_mod
+    from coding.runtime_hooks import oom_guard
 
     src = inspect.getsource(rc_mod.run_coding_task_docker)
     assert 'if benchmark == "swe_pro_v2" else ""' not in src
@@ -645,6 +646,39 @@ def test_oom_guard_enabled_unconditionally_across_coding_benchmarks():
     assert '"nofile=65536:65536"' in src
     assert "RC_IMAGE_ENV_FILE=/var/lib/raven-home/image-env.json" in src
     assert "/opt/host-glibc" in src
+
+    # Verify oom_guard protects `-m raven agent` regardless of arbitrary host RAVEN_ROOT/.venv path,
+    # while never shielding user-spawned heavy child commands (even if prompt text mentions /opt/raven).
+    assert oom_guard.is_protected_argv(
+        [
+            "/custom/host/Raven/.venv/bin/python",
+            "-m",
+            "raven",
+            "agent",
+            "--config",
+            "/var/lib/raven-home/state/instance-main/.config.rendered.1125.json",
+            "--workspace",
+            "/app",
+            "--session",
+            "cli:main",
+            "-m",
+            "Solve task",
+        ]
+    )
+    assert oom_guard.is_protected_argv(
+        [
+            "/custom/host/Raven/.venv/bin/python",
+            "/opt/raven/agents/raven-code/run.py",
+            "--config",
+            "/var/lib/raven-home/code-config.json",
+            "--task",
+            "Solve task",
+        ]
+    )
+    assert oom_guard.is_protected_argv(["sh", "-c", "sh /tmp/.mt2-wrapper-abc.sh > /tmp/.mt2-abc.log 2>&1"])
+    assert not oom_guard.is_protected_argv(["/bin/sh", "-c", "stockfish"])
+    assert not oom_guard.is_protected_argv(["qemu-system-x86_64", "-m", "2048"])
+    assert not oom_guard.is_protected_argv(["python3", "-c", "x = bytearray(2 * 1024**3)", "--task", "/opt/raven"])
 
 
 def test_sitecustomize_preserves_container_env_without_harness_leakage(tmp_path: Path):
