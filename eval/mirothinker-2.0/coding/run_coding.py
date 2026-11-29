@@ -370,6 +370,128 @@ def load_swe_verified_tasks(
 
 _IMAGE_LOAD_LOCKS: dict[str, threading.Lock] = {}
 _IMAGE_LOAD_GUARD = threading.Lock()
+_IMAGE_PULL_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get("MT2_IMAGE_PULL_CONCURRENCY", "2"))))
+
+
+def _strip_scheme(host_or_url: str) -> str:
+    s = host_or_url.strip()
+    for prefix in ("https://", "http://"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix) :]
+            break
+    return s.rstrip("/")
+
+
+def _dockerfile_has_custom_steps(dockerfile: Path, docker_image: str) -> bool:
+    """Return True iff `dockerfile` defines build instructions beyond a pass-through `FROM <docker_image>`."""
+    if not dockerfile.is_file():
+        return False
+    lines: list[str] = []
+    buf = ""
+    for raw in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.endswith("\\"):
+            buf += s[:-1].strip() + " "
+            continue
+        lines.append((buf + s).strip())
+        buf = ""
+    if buf.strip():
+        lines.append(buf.strip())
+    if not lines:
+        return False
+    if not docker_image:
+        return True
+    if len(lines) == 1 and lines[0].upper().startswith("FROM "):
+        tokens = lines[0].split()[1:]
+        while tokens and tokens[0].startswith("--"):
+            tokens.pop(0)
+        if tokens and tokens[0] == docker_image:
+            return False
+    return True
+
+
+def _mirror_image_candidates(img: str, mirror_spec: str) -> list[str]:
+    """Build mirrored OCI references from `DOCKER_REGISTRY_MIRROR`.
+
+    Supports both per-registry mappings (`ghcr.io=ghcr-mirror.example.com,docker.io=hub-mirror.example.com`),
+    registry-specific subdomain mirrors (`ghcr.m.daocloud.io`), and universal prefix mirrors (`m.daocloud.io`).
+    """
+    spec = mirror_spec.strip()
+    if not spec or not img:
+        return []
+    first, sep, rest = img.partition("/")
+    if sep and ("." in first or ":" in first or first == "localhost"):
+        registry, remainder = first, rest
+    else:
+        registry, remainder = "docker.io", img if sep else f"library/{img}"
+
+    if "=" in spec:
+        mapping: dict[str, str] = {}
+        for item in re.split(r"[,;]+", spec):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                k, v = k.strip().lower(), _strip_scheme(v)
+                if k and v:
+                    mapping[k] = v
+        mapped = mapping.get(registry.lower()) or mapping.get("*")
+        if not mapped:
+            return []
+        if registry == "docker.io" and sep:
+            return [f"{mapped}/{img}"]
+        return [f"{mapped}/{remainder}"]
+
+    m = _strip_scheme(spec)
+    if not m:
+        return []
+    if registry == "docker.io":
+        return [f"{m}/{img if sep else remainder}"]
+    reg_prefix = registry.split(".", 1)[0].lower() + "."
+    if m.lower().startswith(reg_prefix):
+        return [f"{m}/{remainder}"]
+    return [f"{m}/{img}"]
+
+
+def _docker_pull_with_retries(ref: str, *, attempts: int = 4, timeout: float = 1200.0) -> None:
+    last_err = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = subprocess.run(["docker", "pull", ref], capture_output=True, text=True, timeout=timeout)
+            if proc.returncode == 0:
+                return
+            last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[-500:]
+        except subprocess.TimeoutExpired:
+            last_err = f"timed out after {int(timeout)}s"
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+    raise RuntimeError(f"docker pull {ref} failed after {attempts} attempts: {last_err}")
+
+
+def _docker_build_with_retries(tag: str, context_dir: Path, *, attempts: int = 3, timeout: float = 1800.0) -> None:
+    env = {**os.environ, "DOCKER_BUILDKIT": os.environ.get("DOCKER_BUILDKIT", "0")}
+    build_args: list[str] = []
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        if os.environ.get(k):
+            build_args += ["--build-arg", f"{k}={os.environ[k]}"]
+    last_err = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            proc = subprocess.run(
+                ["docker", "build", "-t", tag, *build_args, str(context_dir)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+            if proc.returncode == 0:
+                return
+            last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[-500:]
+        except subprocess.TimeoutExpired:
+            last_err = f"timed out after {int(timeout)}s"
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+    raise RuntimeError(f"docker build {tag} failed after {attempts} attempts: {last_err}")
 
 
 def archive_candidates_for_image(image_ref: str, task_id: str) -> list[str]:
@@ -459,26 +581,46 @@ def ensure_task_image(
                 return target
 
         raw_tdir = task.meta.get("task_dir")
-        if raw_tdir:
-            dockerfile_dir = Path(str(raw_tdir)) / "environment"
-            if (dockerfile_dir / "Dockerfile").is_file():
-                tag = img or f"mt2-task/{task.task_id}:local"
-                subprocess.run(["docker", "build", "-t", tag, str(dockerfile_dir)], check=True, timeout=1800)
-                if image_leases is not None:
-                    image_leases.bind(task.task_id, tag)
-                return tag
+        dockerfile_dir = (Path(str(raw_tdir)) / "environment") if raw_tdir else None
+        dockerfile = (dockerfile_dir / "Dockerfile") if dockerfile_dir else None
+        has_custom_dockerfile = bool(dockerfile and _dockerfile_has_custom_steps(dockerfile, img))
 
-        if img:
-            mirror = os.environ.get("DOCKER_REGISTRY_MIRROR", "").strip().rstrip("/")
-            if mirror and "/" in img and "." not in img.split("/", 1)[0]:
-                mirrored = f"{mirror}/{img}"
-                subprocess.run(["docker", "pull", mirrored], check=True, capture_output=True, text=True, timeout=900)
-                subprocess.run(["docker", "tag", mirrored, img], check=True, capture_output=True)
+        if img and not (has_custom_dockerfile and os.environ.get("MT2_PREFER_DOCKERFILE_BUILD") == "1"):
+            mirror_spec = os.environ.get("DOCKER_REGISTRY_MIRROR", "").strip()
+            pull_err: Exception | None = None
+            try:
+                with _IMAGE_PULL_SEM:
+                    if subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode != 0:
+                        pulled = False
+                        for mirrored in _mirror_image_candidates(img, mirror_spec):
+                            try:
+                                _docker_pull_with_retries(mirrored, attempts=2, timeout=900.0)
+                                subprocess.run(["docker", "tag", mirrored, img], check=True, capture_output=True)
+                                if image_leases is not None:
+                                    image_leases.bind(task.task_id, mirrored)
+                                pulled = True
+                                break
+                            except (subprocess.SubprocessError, OSError, RuntimeError) as m_exc:
+                                if os.environ.get("DOCKER_REGISTRY_MIRROR_STRICT") == "1":
+                                    raise
+                                pull_err = m_exc
+                        if not pulled:
+                            _docker_pull_with_retries(img, attempts=4, timeout=1200.0)
                 if image_leases is not None:
-                    image_leases.bind(task.task_id, mirrored)
+                    image_leases.bind(task.task_id, img)
+                return img
+            except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
+                pull_err = exc
+                if not has_custom_dockerfile:
+                    raise RuntimeError(str(pull_err)) from exc
+
+        if dockerfile_dir and dockerfile and dockerfile.is_file() and (not img or has_custom_dockerfile):
+            tag = img or f"mt2-task/{task.task_id}:local"
+            with _IMAGE_PULL_SEM:
+                _docker_build_with_retries(tag, dockerfile_dir, attempts=3, timeout=1800.0)
             if image_leases is not None:
-                image_leases.bind(task.task_id, img)
-            return img
+                image_leases.bind(task.task_id, tag)
+            return tag
     raise RuntimeError(f"Task {task.task_id} has neither a docker_image nor environment/Dockerfile")
 
 
