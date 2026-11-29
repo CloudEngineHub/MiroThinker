@@ -1263,3 +1263,31 @@ def test_zero_mutation_glibc_wrapper_for_musl_gcompat_and_oom_guard(tmp_path: Pa
     assert parsed["exe"] == str(wrapper_stub)
     assert parsed["env"] == {"GOPATH": "/go", "PATH": "/usr/local/go/bin:/usr/bin"}
     assert "MT2_PYTHON_WRAPPER" not in parsed["env"]
+
+
+def test_run_batch_isolates_and_retries_uncaught_generate_exceptions(tmp_path: Path):
+    import subprocess as sp
+    from common.runner import EvalTask, run_batch
+
+    calls = 0
+
+    def flaky_gen(task: EvalTask, _tdir: Path) -> dict:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sp.TimeoutExpired(cmd=["docker", "run"], timeout=600)
+        return {"task_id": task.task_id, "error": None, "failure": None}
+
+    summary = run_batch(
+        run_dir=tmp_path / "batch_retry",
+        tasks=[EvalTask(task_id="t1", prompt="p")],
+        generate_fn=flaky_gen,
+        grade_fn=lambda task, _tdir, _gdir: {"task_id": task.task_id, "graded_ok": True, "score": 1.0},
+        aggregate_fn=lambda grades, planned: {"planned_tasks": planned, "graded_tasks": len(grades), "mean_score": 100.0},
+        manifest_info={"domain": "coding"},
+        concurrency=1,
+        pipeline_grade=True,
+    )
+    assert calls == 2
+    assert summary["graded_tasks"] == 1
+    assert summary["mean_score"] == 100.0

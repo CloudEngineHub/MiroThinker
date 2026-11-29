@@ -132,7 +132,14 @@ def run_batch(
                 }
             # Invalidate any stale grade before re-generating
             (tdir / "_grade.json").unlink(missing_ok=True)
-            last_meta = generate_fn(task, tdir)
+            try:
+                last_meta = generate_fn(task, tdir)
+            except Exception as exc:  # noqa: BLE001 - isolate per-task transient exceptions into retryable infra failure
+                last_meta = {
+                    "task_id": task.task_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "failure": {"category": "environment", "detail": type(exc).__name__},
+                }
             last_meta["attempt"] = attempt
             write_json(tdir / "_meta.json", last_meta)
             cat = (last_meta.get("failure") or {}).get("category")
