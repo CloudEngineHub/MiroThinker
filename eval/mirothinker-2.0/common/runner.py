@@ -65,6 +65,7 @@ def run_batch(
     only_generate: bool = False,
     pipeline_grade: bool = False,
     on_task_complete: Callable[[EvalTask], Any] | None = None,
+    max_consecutive_infra_failures: int = 8,
 ) -> dict[str, Any]:
     """Execute generation and/or grading concurrently with automatic resume and transient retries."""
     run_dir = Path(run_dir).resolve()
@@ -80,6 +81,34 @@ def run_batch(
         },
     )
 
+    abort_event = threading.Event()
+    breaker_lock = threading.Lock()
+    any_succeeded = False
+    consecutive_infra = 0
+
+    def _record_generation_outcome(tid: str, meta: dict) -> None:
+        nonlocal any_succeeded, consecutive_infra
+        with breaker_lock:
+            if generation_done(meta):
+                any_succeeded = True
+                consecutive_infra = 0
+                return
+            cat = (meta.get("failure") or {}).get("category")
+            if cat in ("environment", "model_service"):
+                consecutive_infra += 1
+                if (
+                    not any_succeeded
+                    and max_consecutive_infra_failures > 0
+                    and consecutive_infra >= max_consecutive_infra_failures
+                ):
+                    abort_event.set()
+                    raise RuntimeError(
+                        f"Circuit breaker tripped after {consecutive_infra} consecutive {cat!r} failures "
+                        f"with 0 completed tasks (last task {tid}: {meta.get('error')})"
+                    )
+            else:
+                consecutive_infra = 0
+
     def _run_one(task: EvalTask) -> tuple[str, dict]:
         assert generate_fn is not None
         tdir = tasks_root / task.task_id
@@ -89,16 +118,22 @@ def run_batch(
             return task.task_id, existing  # type: ignore[return-value]
         last_meta: dict = {}
         for attempt in range(1, max_attempts + 1):
+            if abort_event.is_set():
+                return task.task_id, {
+                    "task_id": task.task_id,
+                    "error": "batch aborted by circuit breaker",
+                    "failure": {"category": "aborted", "detail": "circuit_breaker"},
+                }
             # Invalidate any stale grade before re-generating
             (tdir / "_grade.json").unlink(missing_ok=True)
             last_meta = generate_fn(task, tdir)
             last_meta["attempt"] = attempt
             write_json(tdir / "_meta.json", last_meta)
             cat = (last_meta.get("failure") or {}).get("category")
-            if cat not in TRANSIENT_FAILURES:
+            if cat not in TRANSIENT_FAILURES or abort_event.is_set():
                 break
             if attempt < max_attempts:
-                time.sleep(min(30.0, 2.0**attempt))
+                abort_event.wait(min(30.0, 2.0**attempt))
         return task.task_id, last_meta
 
     def _grade_one(task: EvalTask) -> dict:
@@ -143,13 +178,20 @@ def run_batch(
         done_count = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             futs = [pool.submit(_pipeline_one, (i, t)) for i, t in enumerate(tasks)]
-            for fut in concurrent.futures.as_completed(futs):
-                idx, tid, meta, grade = fut.result()
-                indexed_grades.append((idx, grade))
-                done_count += 1
-                status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
-                if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
-                    print(f"[task {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    idx, tid, meta, grade = fut.result()
+                    indexed_grades.append((idx, grade))
+                    done_count += 1
+                    status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
+                    if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
+                        print(f"[task {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+                    _record_generation_outcome(tid, meta)
+            except BaseException:
+                abort_event.set()
+                for pending in futs:
+                    pending.cancel()
+                raise
 
         grades = [g for _, g in sorted(indexed_grades, key=lambda x: x[0])]
         summary = aggregate_fn(grades, len(tasks))
@@ -169,12 +211,19 @@ def run_batch(
         done_count = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             futs = {pool.submit(_gen_wrapped, t): t for t in tasks}
-            for fut in concurrent.futures.as_completed(futs):
-                tid, meta = fut.result()
-                done_count += 1
-                status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
-                if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
-                    print(f"[generate {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    tid, meta = fut.result()
+                    done_count += 1
+                    status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
+                    if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
+                        print(f"[generate {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+                    _record_generation_outcome(tid, meta)
+            except BaseException:
+                abort_event.set()
+                for pending in futs:
+                    pending.cancel()
+                raise
 
     if only_generate or grade_fn is None:
         summary = {"planned_tasks": len(tasks), "only_generate": True}

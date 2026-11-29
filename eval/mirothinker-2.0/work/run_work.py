@@ -161,12 +161,6 @@ def stage_work_task(benchmark: str, task: EvalTask, task_dir: Path) -> Path:
     return ws
 
 
-def _container_api_base(api_base: str, execution_mode: str, offline: bool) -> str:
-    if execution_mode != "docker" or offline:
-        return api_base
-    return api_base.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal")
-
-
 def run_work_task(
     *,
     benchmark: str,
@@ -206,7 +200,7 @@ def run_work_task(
                 else task.prompt
             ),
             "model": args.model,
-            "api_base": _container_api_base(args.api_base, args.execution_mode, offline),
+            "api_base": args.api_base,
             "sampling": sampling,
             "context_window": 262144,
             "max_steps": 250,
@@ -240,7 +234,7 @@ def run_work_task(
             "task_id": task.task_id,
             "prompt": prompt_text,
             "model": args.model,
-            "api_base": _container_api_base(args.api_base, args.execution_mode, offline),
+            "api_base": args.api_base,
             "sampling": sampling,
             "context_window": 262144,
             "max_steps": 500,
@@ -317,7 +311,9 @@ def run_work_task(
             except OSError:
                 pass
 
-    bridge = None
+    bridge = UnixModelForwarder.create(
+        prefix="mt2w", upstream_api_base=args.api_base, api_key=api_key, sock_filename="model.sock"
+    )
     try:
         cmd = [
             "docker",
@@ -332,25 +328,16 @@ def run_work_task(
             f"{ws}:/workspace",
             "-v",
             f"{control}:/control",
+            "-v",
+            f"{bridge.sock_dir}:/model_sock",
             "-e",
-            f"MODEL_API_KEY={api_key}",
+            "MODEL_UNIX_SOCKET=/model_sock/model.sock",
         ]
         if args.raven_root:
             cmd += ["-v", f"{Path(args.raven_root).resolve()}:/opt/raven:ro"]
         if offline:
-            bridge = UnixModelForwarder.create(
-                prefix="mt2w", upstream_api_base=args.api_base, api_key=api_key, sock_filename="model.sock"
-            )
-            cmd += [
-                "--network",
-                "none",
-                "-v",
-                f"{bridge.sock_dir}:/model_sock",
-                "-e",
-                "MODEL_UNIX_SOCKET=/model_sock/model.sock",
-            ]
+            cmd += ["--network", "none"]
         else:
-            cmd += ["--add-host", "host.docker.internal:host-gateway"]
             for key in ("SERPER_API_KEY", "JINA_API_KEY"):
                 if os.environ.get(key):
                     cmd += ["-e", f"{key}={os.environ[key]}"]
@@ -361,8 +348,7 @@ def run_work_task(
         wall_s = float(spec["wall_timeout_s"] or 7200)
         subprocess.run(cmd, check=False, timeout=wall_s + 180.0)
     finally:
-        if bridge:
-            bridge.close()
+        bridge.close()
     entry_meta = control / "_entry_meta.json"
     if entry_meta.is_file():
         return json.loads(entry_meta.read_text(encoding="utf-8"))

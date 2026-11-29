@@ -2,7 +2,7 @@
 
 Containerized evaluation runner, anti-leakage egress proxy, and graders for the three Coding benchmarks:
 
-- **Terminal-Bench 2.1** (`terminal_bench_2_1`, 89 tasks, `avg@5`)
+- **Terminal-Bench 2.1** (`terminal_bench_2_1`, 89 tasks, `avg@10`)
 - **SWE-bench Pro v2.0.0** (`swe_pro_v2`, 642 tasks, `avg@3`)
 - **SWE-bench Verified** (`swe_verified`, 500 tasks, `avg@3`)
 
@@ -68,6 +68,6 @@ You can also pre-build or inspect a benchmark identity file directly:
 python -m coding.egress_proxy.leakrules build-identity /path/to/terminal-bench-2.1 tb21_identity.json
 ```
 
-## Task Image Disk Lifecycle
+## Offline Image Archives & Disk Lifecycle
 
-Full Coding benchmarks span hundreds of gigabytes of task images (89 in Terminal-Bench 2.1, 500 in SWE-bench Verified, 642 in SWE-bench Pro). `run_coding.py` pipelines per-task generation and grading and automatically removes each task image once no unfinished task or container references it, bounding local Docker disk usage to `O(concurrency)`. Set `MT2_CLEANUP_TASK_IMAGES=0` to retain all task images on disk across runs.
+Full Coding benchmarks span hundreds of gigabytes of task images (89 in Terminal-Bench 2.1, 500 in SWE-bench Verified, 642 in SWE-bench Pro). Set `IMAGE_ARCHIVES=/path/to/tars` (colon-separated directories) to load pre-saved `.tar` / `.tar.gz` task images offline across any of the three Coding benchmarks before falling back to `docker pull`. `run_coding.py` pipelines per-task generation and grading and automatically removes each task image once no unfinished task or container references it, bounding local Docker disk usage to `O(concurrency)` (set `MT2_CLEANUP_TASK_IMAGES=0` to retain images across runs).

@@ -8,6 +8,7 @@ import copy
 import gzip
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -364,37 +365,118 @@ def load_swe_verified_tasks(
     return tasks, by_id
 
 
-def ensure_tb21_image(task: EvalTask, image_archives: str = "") -> str:
-    img = str(task.meta.get("docker_image") or "")
-    tdir = Path(task.meta["task_dir"])
-    if img:
-        chk = subprocess.run(["docker", "image", "inspect", img], capture_output=True)
-        if chk.returncode == 0:
+_IMAGE_LOAD_LOCKS: dict[str, threading.Lock] = {}
+_IMAGE_LOAD_GUARD = threading.Lock()
+
+
+def archive_candidates_for_image(image_ref: str, task_id: str) -> list[str]:
+    """Return ordered archive basenames (without extension) for any OCI image reference and task ID."""
+    stems: list[str] = []
+    if image_ref:
+        tail = image_ref.rsplit("/", 1)[-1]
+        name_no_tag, _, tag = tail.partition(":")
+        stems.append(tail.replace(":", "_"))
+        if name_no_tag:
+            stems.append(name_no_tag)
+        if tag and tag not in ("latest", "local"):
+            stems.append(tag)
+        stems.append(re.sub(r"[:/]+", "_", image_ref))
+    if task_id:
+        stems.append(task_id)
+        stems.append(task_id.lower().replace("__", "_1776_"))
+    seen: set[str] = set()
+    names: list[str] = []
+    for s in stems:
+        if s and s not in seen:
+            seen.add(s)
+            names.append(f"{s}.tar")
+            names.append(f"{s}.tar.gz")
+    return names
+
+
+def _load_docker_archive(tar_path: Path) -> tuple[str | None, str | None]:
+    if tar_path.name.endswith(".tar.gz"):
+        with gzip.open(tar_path, "rb") as gz_in:
+            proc = subprocess.Popen(["docker", "load"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            shutil.copyfileobj(gz_in, proc.stdin)
+            proc.stdin.close()
+            out_b, err_b = proc.communicate(timeout=900)
+            if proc.returncode != 0:
+                raise RuntimeError(f"docker load {tar_path} failed: {err_b.decode(errors='replace')[-300:]}")
+            stdout = out_b.decode(errors="replace")
+    else:
+        res = subprocess.run(["docker", "load", "-i", str(tar_path)], capture_output=True, text=True, check=True, timeout=900)
+        stdout = res.stdout
+    loaded_ref = loaded_id = None
+    for line in stdout.splitlines():
+        if "Loaded image:" in line:
+            loaded_ref = line.split("Loaded image:", 1)[1].strip()
+        elif "Loaded image ID:" in line:
+            loaded_id = line.split("Loaded image ID:", 1)[1].strip()
+    return loaded_ref, loaded_id
+
+
+def ensure_task_image(
+    task: EvalTask,
+    image_archives: str = "",
+    image_leases: TaskImageLeaseManager | None = None,
+) -> str:
+    """Resolve a task's Docker image across local cache, offline `IMAGE_ARCHIVES`, local Dockerfile, or registry."""
+    img = str(task.meta.get("docker_image") or "").strip()
+    lock_key = img or task.task_id
+    with _IMAGE_LOAD_GUARD:
+        lock = _IMAGE_LOAD_LOCKS.setdefault(lock_key, threading.Lock())
+
+    with lock:
+        if img and subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0:
+            if image_leases is not None:
+                image_leases.bind(task.task_id, img)
             return img
-    for raw_dir in (image_archives or "").split(":"):
-        if not raw_dir.strip():
-            continue
-        tar_path = Path(raw_dir.strip()) / f"{task.task_id}.tar"
-        if tar_path.is_file():
-            res = subprocess.run(["docker", "load", "-i", str(tar_path)], capture_output=True, text=True, check=True, timeout=600)
-            for line in res.stdout.splitlines():
-                if "Loaded image:" in line:
-                    return line.split("Loaded image:", 1)[1].strip()
-                if "Loaded image ID:" in line:
-                    loaded_id = line.split("Loaded image ID:", 1)[1].strip()
-                    tag = img or f"mt2-tb21/{task.task_id}:local"
-                    subprocess.run(["docker", "tag", loaded_id, tag], check=True)
-                    return tag
-            if img:
-                return img
-    dockerfile_dir = tdir / "environment"
-    if (dockerfile_dir / "Dockerfile").is_file():
-        tag = img or f"mt2-tb21/{task.task_id}:local"
-        subprocess.run(["docker", "build", "-t", tag, str(dockerfile_dir)], check=True, timeout=1800)
-        return tag
-    if img:
-        return img
-    raise RuntimeError(f"Task {task.task_id} has neither a local docker_image nor environment/Dockerfile")
+
+        candidates = archive_candidates_for_image(img, task.task_id)
+        for raw_dir in (image_archives or "").split(":"):
+            base_dir = raw_dir.strip()
+            if not base_dir:
+                continue
+            for fname in candidates:
+                tar_path = Path(base_dir) / fname
+                if not tar_path.is_file():
+                    continue
+                loaded_ref, loaded_id = _load_docker_archive(tar_path)
+                if image_leases is not None and loaded_ref:
+                    image_leases.bind(task.task_id, loaded_ref)
+                target = img or loaded_ref or f"mt2-task/{task.task_id}:local"
+                src = loaded_ref or loaded_id
+                if src and src != target:
+                    if subprocess.run(["docker", "image", "inspect", target], capture_output=True).returncode != 0:
+                        subprocess.run(["docker", "tag", src, target], check=True, capture_output=True)
+                if image_leases is not None:
+                    image_leases.bind(task.task_id, target)
+                return target
+
+        raw_tdir = task.meta.get("task_dir")
+        if raw_tdir:
+            dockerfile_dir = Path(str(raw_tdir)) / "environment"
+            if (dockerfile_dir / "Dockerfile").is_file():
+                tag = img or f"mt2-task/{task.task_id}:local"
+                subprocess.run(["docker", "build", "-t", tag, str(dockerfile_dir)], check=True, timeout=1800)
+                if image_leases is not None:
+                    image_leases.bind(task.task_id, tag)
+                return tag
+
+        if img:
+            mirror = os.environ.get("DOCKER_REGISTRY_MIRROR", "").strip().rstrip("/")
+            if mirror and "/" in img and "." not in img.split("/", 1)[0]:
+                mirrored = f"{mirror}/{img}"
+                subprocess.run(["docker", "pull", mirrored], check=True, capture_output=True, text=True, timeout=900)
+                subprocess.run(["docker", "tag", mirrored, img], check=True, capture_output=True)
+                if image_leases is not None:
+                    image_leases.bind(task.task_id, mirrored)
+            if image_leases is not None:
+                image_leases.bind(task.task_id, img)
+            return img
+    raise RuntimeError(f"Task {task.task_id} has neither a docker_image nor environment/Dockerfile")
 
 
 def read_wire_summary(wire_dir: Path) -> dict[str, Any]:
@@ -595,13 +677,14 @@ def run_coding_task_docker(
             pass
 
     image_archives = os.environ.get("IMAGE_ARCHIVES", "")
-    image = (
-        ensure_tb21_image(task, image_archives)
-        if benchmark == "terminal_bench_2_1"
-        else str(task.meta["docker_image"])
-    )
-    if image_leases is not None:
-        image_leases.bind(task.task_id, image)
+    try:
+        image = ensure_task_image(task, image_archives, image_leases=image_leases)
+    except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
+        return {
+            "task_id": task.task_id,
+            "error": f"image setup failed: {exc}",
+            "failure": {"category": "environment", "detail": "image_setup_failed"},
+        }
     cpus = float(task.meta.get("cpus", 1.0))
     memory_mb = int(task.meta.get("memory_mb", 4096 if benchmark != "terminal_bench_2_1" else 2048))
     wall_s = float(14400 if benchmark == "terminal_bench_2_1" else 9000)
@@ -960,33 +1043,9 @@ def main(argv: list[str] | None = None) -> int:
         agg_fn = aggregate_terminal_bench
     elif args.benchmark == "swe_pro_v2":
         tasks = load_swe_pro_v2_tasks(dataset_path, limit=args.limit, task_ids=selected_ids)
-        grade_fn = (
-            None
-            if args.only_generate
-            else lambda task, tdir, gdir: grade_swe_pro_v2_task(
-                task_id=task.task_id,
-                task_dir_in_release=Path(task.meta["task_dir"]),
-                patch_path=tdir / "workspace" / "deliverable_files" / "patch.diff",
-                grade_dir=gdir,
-                image=task.meta["docker_image"],
-                grader_proxy=grader_proxy,
-            )
-        )
         agg_fn = aggregate_swe_pro_v2
     else:
         tasks, verified_rows = load_swe_verified_tasks(dataset_path, limit=args.limit, task_ids=selected_ids)
-        grade_fn = (
-            None
-            if args.only_generate
-            else lambda task, tdir, gdir: grade_swe_verified_task(
-                task_id=task.task_id,
-                instance_row=verified_rows[task.task_id],
-                patch_path=tdir / "workspace" / "deliverable_files" / "patch.diff",
-                grade_dir=gdir,
-                grader_python=grader_python,
-                pip_proxy=grader_proxy,
-            )
-        )
         agg_fn = aggregate_swe_verified
 
     out_dir = Path(args.output_dir).resolve()
@@ -1003,6 +1062,36 @@ def main(argv: list[str] | None = None) -> int:
             "mirothinker2-raven-work:latest",
         },
     )
+    image_archives = os.environ.get("IMAGE_ARCHIVES", "")
+    if args.benchmark == "swe_pro_v2":
+        grade_fn = (
+            None
+            if args.only_generate
+            else lambda task, tdir, gdir: grade_swe_pro_v2_task(
+                task_id=task.task_id,
+                task_dir_in_release=Path(task.meta["task_dir"]),
+                patch_path=tdir / "workspace" / "deliverable_files" / "patch.diff",
+                grade_dir=gdir,
+                image=ensure_task_image(task, image_archives, image_leases=image_leases),
+                grader_proxy=grader_proxy,
+            )
+        )
+    elif args.benchmark == "swe_verified":
+        grade_fn = (
+            None
+            if args.only_generate
+            else lambda task, tdir, gdir: (
+                ensure_task_image(task, image_archives, image_leases=image_leases),
+                grade_swe_verified_task(
+                    task_id=task.task_id,
+                    instance_row=verified_rows[task.task_id],
+                    patch_path=tdir / "workspace" / "deliverable_files" / "patch.diff",
+                    grade_dir=gdir,
+                    grader_python=grader_python,
+                    pip_proxy=grader_proxy,
+                ),
+            )[1]
+        )
     gen_fn = None
     if not args.only_grade:
         preflight_coding(
