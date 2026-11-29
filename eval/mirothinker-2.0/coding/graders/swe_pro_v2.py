@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -83,9 +84,30 @@ class DockerBox:
         raise RuntimeError(f"docker run {name} failed 3 times: {last}")
 
     def put(self, host_path: Path, dest: str) -> None:
-        _docker(["cp", str(host_path), f"{self.name}:{dest}"], timeout=1800, check=True)
+        if host_path.is_dir():
+            _docker(
+                [
+                    "exec",
+                    "-u",
+                    "0",
+                    self.name,
+                    "sh",
+                    "-c",
+                    f"rm -rf -- {shlex.quote(dest)} && mkdir -p -- {shlex.quote(dest)}",
+                ],
+                timeout=120,
+                check=True,
+            )
+            _docker(["cp", f"{host_path}/.", f"{self.name}:{dest}"], timeout=1800, check=True)
+        else:
+            parent = str(Path(dest).parent)
+            if parent and parent != "/":
+                _docker(["exec", "-u", "0", self.name, "mkdir", "-p", "--", parent], timeout=60)
+            _docker(["cp", str(host_path), f"{self.name}:{dest}"], timeout=1800, check=True)
 
     def get(self, src: str, host_path: Path) -> bool:
+        if host_path.is_dir():
+            shutil.rmtree(host_path, ignore_errors=True)
         host_path.parent.mkdir(parents=True, exist_ok=True)
         return _docker(["cp", f"{self.name}:{src}", str(host_path)], timeout=1800).returncode == 0
 

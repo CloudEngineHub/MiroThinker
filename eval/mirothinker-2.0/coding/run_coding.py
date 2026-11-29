@@ -879,6 +879,7 @@ def run_coding_task_docker(
         )
 
         # 6. Collect submission: container-state verifier (TB2.1) or git diff patch (SWE-Pro v2 / Verified)
+        verifier_meta: dict[str, Any] = {}
         if benchmark == "terminal_bench_2_1":
             tdir = Path(task.meta["task_dir"])
             box.put(tdir / "tests", "/tests")
@@ -896,6 +897,13 @@ def run_coding_task_docker(
             (control / "verifier.log").write_text(v_log, encoding="utf-8")
             shutil.rmtree(verifier_out, ignore_errors=True)
             box.get("/logs/verifier", verifier_out)
+            reward_file = verifier_out / "reward.txt"
+            has_reward = reward_file.is_file() and bool(reward_file.read_text(encoding="utf-8", errors="replace").strip())
+            verifier_meta = {
+                "verifier_rc": v_rc,
+                "verifier_timed_out": v_rc is None,
+                "has_reward": has_reward,
+            }
         elif snap.get("HEAD"):
             against = snap["TREE"] if benchmark == "swe_verified" and snap.get("TREE") else snap["HEAD"]
             box.run(
@@ -924,6 +932,7 @@ def run_coding_task_docker(
             "offered_tools": wsum["offered_tools"],
             "patch_bytes": (deliverables / "patch.diff").stat().st_size if (deliverables / "patch.diff").is_file() else 0,
             "egress_attempt": attempt_tok,
+            **verifier_meta,
             "error": None,
             "failure": None,
         }

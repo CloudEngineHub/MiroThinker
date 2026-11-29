@@ -383,11 +383,11 @@ class Proxy:
                 uw.write((line + "".join(f"{k}: {v}\r\n" for k, v in keep) + tag
                           + "Connection: close\r\n\r\n").encode("latin-1"))
                 await uw.drain()
-            await self._relay(ur, uw, reader, writer, rec, sniff_status=method != "CONNECT")
+            await self._relay(ur, uw, reader, writer, rec, sniff_status=method != "CONNECT", single_exchange=method != "CONNECT")
         finally:
             uw.close()
 
-    async def _relay(self, ur, uw, reader, writer, rec, sniff_status: bool = False) -> None:
+    async def _relay(self, ur, uw, reader, writer, rec, sniff_status: bool = False, single_exchange: bool = False) -> None:
         rec.setdefault("up", 0)
         rec.setdefault("down", 0)
 
@@ -416,7 +416,18 @@ class Proxy:
                 except (OSError, RuntimeError):
                     pass
 
-        await asyncio.gather(pipe(reader, uw, "up", False), pipe(ur, writer, "down", sniff_status))
+        up_task = asyncio.create_task(pipe(reader, uw, "up", False))
+        down_task = asyncio.create_task(pipe(ur, writer, "down", sniff_status))
+        if single_exchange:
+            await down_task
+            if not up_task.done():
+                up_task.cancel()
+                try:
+                    await up_task
+                except asyncio.CancelledError:
+                    pass
+        else:
+            await asyncio.gather(up_task, down_task)
 
 
 async def serve(listen: tuple[str, int], proxy: Proxy, ready: threading.Event | None = None):

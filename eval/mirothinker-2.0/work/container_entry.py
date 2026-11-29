@@ -531,15 +531,29 @@ def main() -> int:
             }
         )
         if rounds and rounds[-1]["rc"] != 0:
+            last_rc = rounds[-1]["rc"]
+            dtext = str(meta.get("deliverable_text") or "")
             if proxy.model_service_errors > 0 and proxy.turn <= 1:
                 meta.update(
-                    error=f"model endpoint error (rc={rounds[-1]['rc']})",
+                    error=f"model endpoint error (rc={last_rc})",
                     failure={"category": "model_service", "detail": "upstream model error"},
+                )
+            elif "longer than the model's context window" in dtext or "context_length_exceeded" in dtext:
+                meta.update(
+                    error="raven-work exceeded model context window",
+                    failure={"category": "agent", "detail": "context_length_exceeded"},
+                )
+                with (control / "runner.log").open("a", encoding="utf-8") as log_tail:
+                    log_tail.write("\n[entry] Note: exit code 1 was caused by exceeding the model context window.\n")
+            elif last_rc == 124:
+                meta.update(
+                    error="raven-work hit wall-clock timeout",
+                    failure={"category": "agent", "detail": "wall_timeout"},
                 )
             else:
                 meta.update(
-                    error=f"raven-work exited {rounds[-1]['rc']}",
-                    failure={"category": "agent", "detail": f"exit_{rounds[-1]['rc']}"},
+                    error=f"raven-work exited {last_rc}",
+                    failure={"category": "agent", "detail": f"exit_{last_rc}"},
                 )
     finally:
         proxy.close()
