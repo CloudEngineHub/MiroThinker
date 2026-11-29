@@ -2,7 +2,7 @@
 
 Containerized evaluation runner, anti-leakage egress proxy, and graders for the three Coding benchmarks:
 
-- **Terminal-Bench 2.1** (`terminal_bench_2_1`, 89 tasks, `avg@10`)
+- **Terminal-Bench 2.1** (`terminal_bench_2_1`, 89 tasks, `avg@5`)
 - **SWE-bench Pro v2.0.0** (`swe_pro_v2`, 642 tasks, `avg@3`)
 - **SWE-bench Verified** (`swe_verified`, 500 tasks, `avg@3`)
 
@@ -20,7 +20,7 @@ Prerequisites: Docker and a local checkout of [Raven](https://github.com/EverMin
 export RAVEN_ROOT=/path/to/Raven
 cd eval/mirothinker-2.0
 
-# Terminal-Bench 2.1 (pass the checkout root or its tasks/ directory)
+# Terminal-Bench 2.1 (pass --num-runs 5 or --num-runs auto to run and aggregate all 5 runs for avg@5)
 python run.py \
   --benchmark terminal_bench_2_1 \
   --data /path/to/terminal-bench-2.1 \

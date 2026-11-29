@@ -254,7 +254,7 @@ MiroThinker-2.0 preview is evaluated on sixteen benchmarks: the three agentic do
 
 | Domain | Benchmark | Version / subset | Tasks | Runs | Scoring |
 |:--|:--|:--|--:|--:|:--|
-| Coding | [Terminal-Bench](https://arxiv.org/abs/2601.11868) | 2.1 | 89 | 10 | tests of the task |
+| Coding | [Terminal-Bench](https://arxiv.org/abs/2601.11868) | 2.1 | 89 | 5 | tests of the task |
 |  | [SWE-bench Pro](https://arxiv.org/abs/2509.16941) | v2.0.0 | 642 | 3 | hidden tests |
 |  | [SWE-bench Verified](https://openai.com/index/introducing-swe-bench-verified/) | full | 500 | 3 | hidden tests |
 | Work | [GDPval](https://arxiv.org/abs/2510.04374) | gold subset | 220 | 1 | Elo, pairwise LLM judge |

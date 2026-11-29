@@ -47,7 +47,7 @@ python run.py \
   --api-base http://localhost:8000/v1 \
   --output-dir runs/aime2026
 
-# Agentic benchmark (Coding / Work / Deep research)
+# Agentic benchmark (pass --num-runs auto to run the protocol's k independent runs and aggregate avg@k)
 python run.py \
   --benchmark browsecomp \
   --data /path/to/browsecomp.jsonl \
@@ -68,7 +68,7 @@ On all benchmarks we sample with a temperature of 1.0, top-p of 0.95, and top-k 
 
 | Domain | Benchmark | `--benchmark` | Version / subset | Tasks | Runs | Scoring |
 |:--|:--|:--|:--|--:|--:|:--|
-| [Coding](coding/README.md) | Terminal-Bench | `terminal_bench_2_1` | 2.1 | 89 | 10 | tests of the task |
+| [Coding](coding/README.md) | Terminal-Bench | `terminal_bench_2_1` | 2.1 | 89 | 5 | tests of the task |
 | | SWE-bench Pro | `swe_pro_v2` | v2.0.0 | 642 | 3 | hidden tests |
 | | SWE-bench Verified | `swe_verified` | full | 500 | 3 | hidden tests |
 | [Work](work/README.md) | GDPval | `gdpval` | gold subset | 220 | 1 | Elo, pairwise LLM judge |
