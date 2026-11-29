@@ -858,22 +858,21 @@ def run_coding_task_docker(
             _, snap_out = box.run(SNAPSHOT_SH.format(repo=shlex.quote(workdir)), timeout_s=300, user="0")
             snap = parse_kv(snap_out)
 
-        # 4. Stage RAVEN_HOME outside workdir & launch Raven-Code
+        # 4. Stage RAVEN_HOME outside workdir, start container-wide OOM guard as root, & launch Raven-Code
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in RAVEN_CODE_SWITCHES.items())
-        oom_line = f"{py_bin} /control/oom_guard.py >/dev/null 2>&1 &\n" if benchmark == "swe_pro_v2" else ""
         cond_line = ACTIVATE_TESTBED if benchmark == "swe_verified" else ""
         uid_gid = f"{who.get('UID', '0')}:{who.get('GID', '0')}"
         box.run(
             f"mkdir -p /var/lib/raven-home/.raven && cp /control/code-config.json /var/lib/raven-home/code-config.json "
             f"&& cp /control/message.txt /var/lib/raven-home/.raven/message-1.txt "
-            f"&& chown -R {uid_gid} /var/lib/raven-home && chmod a+x /root 2>/dev/null || true",
+            f"&& chown -R {uid_gid} /var/lib/raven-home && chmod a+x /root 2>/dev/null || true\n"
+            f"nohup {py_bin} /control/oom_guard.py >/dev/null 2>&1 &",
             timeout_s=60,
             user="0",
         )
         agent_sh = (
             f"export {exports} RAVEN_HOME=/var/lib/raven-home/.raven CODE_STATE_ROOT=/var/lib/raven-home/state "
             f"PYTHONPATH={shlex.quote(py_path_in_container)}\n"
-            f"{oom_line}"
             f"cd {shlex.quote(workdir)}\n"
             f"{cond_line}"
             'MSG="$(cat /var/lib/raven-home/.raven/message-1.txt)"; rm -f /var/lib/raven-home/.raven/message-1.txt\n'
@@ -884,9 +883,10 @@ def run_coding_task_docker(
         rc, agent_log = box.run(agent_sh, timeout_s=wall_s)
         (control / "agent.log").write_text(agent_log, encoding="utf-8")
 
-        # 5. Reap Raven agent processes (preserving background services started via run_in_background!)
+        # 5. Reap OOM guard & Raven agent processes (preserving background services started via run_in_background!)
         box.run(
             f"cp /tmp/.rc-oom-guard.json /control/oom_guard.json 2>/dev/null; "
+            f"pkill -9 -f '/control/oom_guard.py'; "
             f"pkill -9 -f '/opt/raven/agents/raven-code/run.py'; "
             f"pkill -9 -f '{py_bin} -m raven agent'; "
             f"cp -r /var/lib/raven-home/.raven /control/raven_home 2>/dev/null; "

@@ -622,3 +622,13 @@ def test_unified_multi_run_aggregation_and_tb21_avg5(tmp_path: Path, monkeypatch
     assert agg["mean_score_pct"] == 68.0
     assert agg["std_score_pct"] == 3.0
     assert [r["score_pct"] for r in agg["runs"]] == [65.0, 68.0, 71.0]
+
+
+def test_oom_guard_enabled_unconditionally_across_coding_benchmarks():
+    import inspect
+    import coding.run_coding as rc_mod
+
+    src = inspect.getsource(rc_mod.run_coding_task_docker)
+    assert 'if benchmark == "swe_pro_v2" else ""' not in src
+    assert "nohup {py_bin} /control/oom_guard.py >/dev/null 2>&1 &" in src
+    assert "pkill -9 -f '/control/oom_guard.py'" in src
