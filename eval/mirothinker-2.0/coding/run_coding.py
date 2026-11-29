@@ -673,6 +673,9 @@ def run_coding_task_docker(
     (control / "message.txt").write_text(task.prompt, encoding="utf-8")
     shutil.copyfile(HOOKS / "wire_bridge.py", control / "wire_bridge.py")
     shutil.copyfile(HOOKS / "oom_guard.py", control / "oom_guard.py")
+    pyhooks = control / "pyhooks"
+    pyhooks.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(HOOKS / "sitecustomize.py", pyhooks / "sitecustomize.py")
     for item in [control, *control.rglob("*")]:
         try:
             item.chmod(0o777 if item.is_dir() else 0o666)
@@ -702,6 +705,12 @@ def run_coding_task_docker(
     egress_identity = os.environ.get("TB21_IDENTITY_JSON", "")
     egress_tls = bool(egress_identity) or os.environ.get("TB21_EGRESS_TLS") == "1"
     if benchmark == "terminal_bench_2_1" and task.meta.get("allow_internet", True):
+        # Configure apt retries & disable plain-HTTP pipelining across single-exchange proxy hops
+        extra_Prep.append(
+            'if [ -d /etc/apt/apt.conf.d ]; then '
+            'printf \'Acquire::Retries "3";\\nAcquire::http::Pipeline-Depth "0";\\n\' >/etc/apt/apt.conf.d/99mt2-resilience; '
+            'fi'
+        )
         # Archived Debian releases (stretch/buster/bullseye) moved debian-security upstream to archive.debian.org
         extra_Prep.append(
             'if [ -f /etc/os-release ] && grep -qE \'^VERSION_CODENAME="?(stretch|buster|bullseye)"?$\' /etc/os-release; then '
@@ -779,6 +788,11 @@ def run_coding_task_docker(
                 mounted_py_roots.add(str(cand))
         if raven_python_dir and raven_python_dir.is_dir():
             mounts += ["-v", f"{raven_python_dir}:{raven_python_dir}:ro"]
+        host_glibc_ld = Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        if host_glibc_ld.exists():
+            host_glibc_dir = os.path.realpath(str(host_glibc_ld.parent))
+            if os.path.isdir(host_glibc_dir):
+                mounts += ["-v", f"{host_glibc_dir}:/opt/host-glibc:ro"]
 
         run_args = [
             "run",
@@ -789,6 +803,8 @@ def run_coding_task_docker(
             str(cpus),
             "--memory",
             f"{memory_mb}m",
+            "--ulimit",
+            "nofile=65536:65536",
             *(
                 ["--ulimit", f"fsize={int(task.meta['storage_mb']) * 1024 * 1024}"]
                 if task.meta.get("storage_mb")
@@ -826,8 +842,17 @@ def run_coding_task_docker(
                 ),
             ]
         )
-        # 1. Start wire_bridge inside container and verify Raven runtime imports cleanly
+        # 1. On musl/Alpine containers, expose read-only host glibc loader so host Python venv runs natively;
+        #    then start wire_bridge inside container and verify Raven runtime imports cleanly.
+        musl_shim = (
+            "if [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ -e /opt/host-glibc/ld-linux-x86-64.so.2 ]; then "
+            "mkdir -p /lib64 /lib /usr/lib && ln -sf /opt/host-glibc/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 "
+            "&& { [ ! -e /lib/x86_64-linux-gnu ] && ln -sf /opt/host-glibc /lib/x86_64-linux-gnu || true; } "
+            "&& { [ ! -e /usr/lib/x86_64-linux-gnu ] && ln -sf /opt/host-glibc /usr/lib/x86_64-linux-gnu || true; }; "
+            "fi\n"
+        )
         _, bridge_out = box.run(
+            f"{musl_shim}"
             f"PYTHONPATH={shlex.quote(py_path_in_container)} {py_bin} -c 'import ssl, sqlite3, raven; print(\"RAVEN_RUNTIME_OK\")'\n"
             f"CODE_MODEL_API_KEY={shlex.quote(api_key)} nohup {py_bin} /control/wire_bridge.py "
             "--port 18080 --socket /model_sock/m.sock --wire /control/wire >/control/bridge.log 2>&1 &\n"
@@ -870,11 +895,14 @@ def run_coding_task_docker(
             timeout_s=60,
             user="0",
         )
+        py_hook_path = f"/control/pyhooks:{py_path_in_container}"
         agent_sh = (
-            f"export {exports} RAVEN_HOME=/var/lib/raven-home/.raven CODE_STATE_ROOT=/var/lib/raven-home/state "
-            f"PYTHONPATH={shlex.quote(py_path_in_container)}\n"
             f"cd {shlex.quote(workdir)}\n"
             f"{cond_line}"
+            f"{py_bin} -c 'import json, os; open(\"/var/lib/raven-home/image-env.json\", \"w\").write("
+            "json.dumps({\"env\": {k: v for k, v in os.environ.items() if k not in (\"SHLVL\", \"_\", \"PWD\", \"OLDPWD\")}}))'\n"
+            f"export {exports} RAVEN_HOME=/var/lib/raven-home/.raven CODE_STATE_ROOT=/var/lib/raven-home/state "
+            f"RC_IMAGE_ENV_FILE=/var/lib/raven-home/image-env.json PYTHONPATH={shlex.quote(py_hook_path)}\n"
             'MSG="$(cat /var/lib/raven-home/.raven/message-1.txt)"; rm -f /var/lib/raven-home/.raven/message-1.txt\n'
             f'{py_bin} /opt/raven/agents/raven-code/run.py --config /var/lib/raven-home/code-config.json '
             f'--workspace {shlex.quote(workdir)} --session main --task "$MSG"\n'
@@ -890,6 +918,7 @@ def run_coding_task_docker(
             f"pkill -9 -f '/opt/raven/agents/raven-code/run.py'; "
             f"pkill -9 -f '{py_bin} -m raven agent'; "
             f"cp -r /var/lib/raven-home/.raven /control/raven_home 2>/dev/null; "
+            f"cp -r /var/lib/raven-home/state /control/raven_state 2>/dev/null; "
             f"chmod -R a+rwX /control 2>/dev/null; true",
             timeout_s=120,
             user="0",
@@ -910,7 +939,12 @@ def run_coding_task_docker(
             v_env = "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in venv_map.items()) + "\n"
             v_timeout = float(task.meta.get("verifier_timeout_s", 900))
             box.run("mkdir -p /logs/verifier /logs/agent /opt/uv-python-rw", timeout_s=30, user="0")
-            v_rc, v_log = box.run(f"{v_env}bash /tests/test.sh\n", timeout_s=v_timeout, user="0", workdir=workdir)
+            v_rc, v_log = box.run(
+                f"{v_env}if command -v bash >/dev/null 2>&1; then bash /tests/test.sh; else sh /tests/test.sh; fi\n",
+                timeout_s=v_timeout,
+                user="0",
+                workdir=workdir,
+            )
             (control / "verifier.log").write_text(v_log, encoding="utf-8")
             shutil.rmtree(verifier_out, ignore_errors=True)
             box.get("/logs/verifier", verifier_out)

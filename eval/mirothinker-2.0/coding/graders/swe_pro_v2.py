@@ -63,7 +63,20 @@ class DockerBox:
         env: dict[str, str] | None = None,
         sysctls: dict[str, str] | None = None,
     ) -> "DockerBox":
-        args = ["run", "-d", "--name", name, "--cpus", str(cpus), "--memory", f"{memory_mb}m", "--network", network]
+        args = [
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--cpus",
+            str(cpus),
+            "--memory",
+            f"{memory_mb}m",
+            "--ulimit",
+            "nofile=65536:65536",
+            "--network",
+            network,
+        ]
         if cpuset:
             args += ["--cpuset-cpus", cpuset]
         for k, v in (sysctls or {}).items():
@@ -134,17 +147,31 @@ class DockerBox:
         wrapper_in = f"/tmp/.mt2-wrapper-{token}.sh"
         log_file = log_path or f"/tmp/.mt2-{token}.log"
         rc_file = f"/tmp/.mt2-{token}.rc"
-        cd = f"cd {shlex.quote(workdir)}\n" if workdir else ""
+        cd = f"cd {shlex.quote(workdir)} || exit 97\n" if workdir else ""
         with tempfile.TemporaryDirectory(prefix="mt2-exec-") as tmp:
             (Path(tmp) / "s").write_text(script, encoding="utf-8")
             (Path(tmp) / "w").write_text(
-                f"{cd}timeout -k 20 {int(timeout_s)} bash {script_in} > {log_file} 2>&1\necho $? > {rc_file}\n",
+                f"{cd}"
+                "SH_BIN=$(command -v bash || echo sh)\n"
+                "if timeout -k 20 1 true >/dev/null 2>&1; then\n"
+                f'  exec timeout -k 20 {int(timeout_s)} "$SH_BIN" {script_in}\n'
+                "else\n"
+                f'  exec timeout {int(timeout_s)} "$SH_BIN" {script_in}\n'
+                "fi\n",
                 encoding="utf-8",
             )
             self.put(Path(tmp) / "s", script_in)
             self.put(Path(tmp) / "w", wrapper_in)
         _docker(
-            ["exec", "-d", *(["-u", user] if user else []), self.name, "bash", "-c", f"nohup bash {wrapper_in} >/dev/null 2>&1 &"],
+            [
+                "exec",
+                "-d",
+                *(["-u", user] if user else []),
+                self.name,
+                "sh",
+                "-c",
+                f"sh {wrapper_in} > {log_file} 2>&1 < /dev/null; echo $? > {rc_file}",
+            ],
             timeout=120,
             check=True,
         )
@@ -225,7 +252,12 @@ def grade_swe_pro_v2_task(
             rc, out = box.run(f"cd /app 2>/dev/null || cd /testbed; {APPLY}", timeout_s=300, user="0")
             row["apply_rc"] = rc
             (grade_dir / "apply.log").write_text(out, encoding="utf-8")
-        rc, log = box.run("bash /tests/test.sh\n", timeout_s=timeout, user="0", log_path="/tmp/verifier.log")
+        rc, log = box.run(
+            "if command -v bash >/dev/null 2>&1; then bash /tests/test.sh; else sh /tests/test.sh; fi\n",
+            timeout_s=timeout,
+            user="0",
+            log_path="/tmp/verifier.log",
+        )
         row["rc"] = rc
         (grade_dir / "verifier.log").write_text(log, encoding="utf-8")
         box.get("/logs/verifier", grade_dir / "verifier")

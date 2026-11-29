@@ -23,13 +23,15 @@ BLOCK_BODY = b"blocked by evaluation network policy\n"
 HEAD_LIMIT = 64 * 1024
 HEAD_TIMEOUT = 30
 CONNECT_TIMEOUT = 30
+UPSTREAM_HEAD_TIMEOUT = 25
 CHUNK = 64 * 1024
 
 
 class Policy:
     def __init__(self, mode: str = "record", deny: list[dict] | None = None, version: str = "",
                  intercept: list[str] | None = None, deny_style: str = "403", passthrough: list[str] | None = None,
-                 intercept_ports: list[int] | None = None, intercept_ip_literals: bool = False):
+                 intercept_ports: list[int] | None = None, intercept_ip_literals: bool = False,
+                 block_private_ips: bool = False):
         if mode not in ("record", "enforce"):
             raise ValueError(f"mode {mode!r}")
         if deny_style not in ("403", "notfound"):
@@ -41,6 +43,7 @@ class Policy:
         self.intercept_ports = set(intercept_ports or [443])
         self.deny_style = deny_style
         self.intercept_ip_literals = bool(intercept_ip_literals)
+        self.block_private_ips = bool(block_private_ips)
 
     @classmethod
     def load(cls, path: str | None) -> "Policy":
@@ -50,7 +53,7 @@ class Policy:
             j = json.load(fh)
         return cls(j.get("mode", "record"), j.get("deny", []), j.get("version", ""), j.get("intercept"),
                    j.get("deny_style", "403"), j.get("passthrough"), j.get("intercept_ports"),
-                   j.get("intercept_ip_literals", False))
+                   j.get("intercept_ip_literals", False), j.get("block_private_ips", False))
 
     @staticmethod
     def public_ip(host: str) -> bool:
@@ -59,6 +62,14 @@ class Policy:
         except ValueError:
             return False
         return ip.is_global
+
+    @staticmethod
+    def private_ip(host: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        return not ip.is_global
 
     @staticmethod
     def _match(pattern: str, host: str) -> bool:
@@ -254,6 +265,9 @@ class Proxy:
             elif noncanonical_address(host):
                 # an address spelled as a number or in hex / octal parts: no name rule sees what it names
                 decision, rule = "deny", "structural:noncanonical-address"
+            elif (self.policy.block_private_ips and route is None and self.policy.private_ip(host)
+                  and self.phase(rec["_trusted"]) == "agent"):
+                decision, rule = "deny", "structural:private-ip"
             elif (method == "CONNECT" and port == 80 and self.mitm is not None and self.policy.intercepts(host)
                   and self.phase(rec["_trusted"]) == "agent"):
                 # plain HTTP inside a tunnel to a host whose requests are checked: it would pass unchecked
@@ -344,7 +358,9 @@ class Proxy:
             if not att and self.last_attempt.get(rec.get("client") or ""):
                 att = self.last_attempt[rec["client"]]
                 rec["attempt_by_client"] = att   # no token (git sends none): the client's last one
-            tag = f"X-Ehub-Attempt: {att or ''}\r\nX-Ehub-Client: {rec.get('client') or ''}\r\n"
+            safe_att = (att or "").replace("\r", "").replace("\n", "")
+            safe_cli = (rec.get("client") or "").replace("\r", "").replace("\n", "")
+            tag = f"X-Ehub-Attempt: {safe_att}\r\nX-Ehub-Client: {safe_cli}\r\n"
             ur, uw = await asyncio.wait_for(asyncio.open_connection(*self.mitm), CONNECT_TIMEOUT)
             via_upstream = True                  # the interceptor takes proxy requests, like the upstream does
         else:
@@ -380,8 +396,9 @@ class Proxy:
                 keep = [(k, v) for k, v in headers if k.lower() not in
                         ("proxy-authorization", "proxy-connection", "connection", "keep-alive")]
                 line = f"{method} {target if via_upstream else path} {version}\r\n"
+                proxy_conn = "Proxy-Connection: close\r\n" if via_upstream else ""
                 uw.write((line + "".join(f"{k}: {v}\r\n" for k, v in keep) + tag
-                          + "Connection: close\r\n\r\n").encode("latin-1"))
+                          + proxy_conn + "Connection: close\r\n\r\n").encode("latin-1"))
                 await uw.drain()
             await self._relay(ur, uw, reader, writer, rec, sniff_status=method != "CONNECT", single_exchange=method != "CONNECT")
         finally:
@@ -395,9 +412,23 @@ class Proxy:
             first = sniff
             try:
                 while True:
-                    data = await src.read(CHUNK)
-                    if not data:
-                        break
+                    if first:
+                        try:
+                            data = await asyncio.wait_for(src.read(CHUNK), UPSTREAM_HEAD_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            rec["status"] = 502
+                            rec["error"] = "upstream_head_timeout"
+                            await self._reply(dst, 502, b"upstream timeout\n")
+                            break
+                        if not data:
+                            rec["status"] = 502
+                            rec["error"] = "upstream_empty_eof"
+                            await self._reply(dst, 502, b"empty upstream response\n")
+                            break
+                    else:
+                        data = await src.read(CHUNK)
+                        if not data:
+                            break
                     if first:
                         first = False
                         try:
