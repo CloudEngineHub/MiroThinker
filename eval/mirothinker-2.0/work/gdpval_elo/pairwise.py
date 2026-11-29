@@ -140,7 +140,8 @@ def build_section_blocks(title: str, files: list[Path], vision: bool = True, max
         blocks.append({"type": "text", "text": f"### File: {f.name} ({f.stat().st_size} bytes)\n{preview}\n"})
         if vision and img_used < max_images and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
             if f.stat().st_size <= 15 * 1024 * 1024:
-                mime = "image/png" if f.suffix.lower() == ".png" else "image/jpeg"
+                ext = f.suffix.lower()
+                mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
                 b64 = base64.b64encode(f.read_bytes()).decode("ascii")
                 blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
                 img_used += 1
@@ -206,15 +207,20 @@ def cmd_judge_pair(args: argparse.Namespace) -> int:
         return 0
     msgs = build_pairwise_messages(prompt_text, refs, sub_a, sub_b, vision=not args.text_only)
     api_key = os.environ.get(args.judge_api_key_env) or os.environ.get("OPENAI_API_KEY") or ""
+    extra_body: dict[str, Any] = {}
+    if os.environ.get("JUDGE_REASONING_EFFORT"):
+        extra_body["reasoning_effort"] = os.environ["JUDGE_REASONING_EFFORT"]
+    temp_env = os.environ.get("JUDGE_TEMPERATURE")
     reply = judge_chat(
         {
             "api_base": args.judge_api_base,
             "api_key": api_key,
             "model": args.judge_model,
-            "temperature": 0.0,
-            "max_tokens": 8192,
+            "temperature": float(temp_env) if temp_env is not None else 0.0,
+            "max_tokens": int(os.environ.get("JUDGE_MAX_TOKENS", "8192")),
             "timeout_s": 600,
-            "attempts": 3,
+            "attempts": 5,
+            **({"extra_body": extra_body} if extra_body else {}),
         },
         msgs,
     )

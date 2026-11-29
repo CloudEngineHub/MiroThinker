@@ -19,10 +19,25 @@ if str(ROOT) not in sys.path:
 
 from common.runner import EvalTask, run_batch, write_json  # noqa: E402
 from common.unix_forwarder import UnixModelForwarder, resolve_shared_tmp_root  # noqa: E402
+from work.graders.gdpval import aggregate_gdpval, grade_gdpval_task  # noqa: E402
 from work.graders.jobbench import aggregate_jobbench, grade_jobbench_task  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
+
+WORKSPACE_ROLES = {
+    "Product Manager": "chanpin",
+    "AI Product Manager": "chanpin",
+    "Backend Developer": "kaifa",
+    "Researcher": "research",
+    "Operations Manager": "yunying",
+    "Logistics Manager": "houqin",
+    "产品人员": "chanpin",
+    "开发人员": "kaifa",
+    "研究人员": "research",
+    "运营人员": "yunying",
+    "行政/后勤人员": "houqin",
+}
 
 
 def as_list(value: Any) -> list[Any]:
@@ -87,7 +102,9 @@ def preflight_work(*, execution_mode: str, docker_image: str, raven_root: str | 
         )
 
 
-def load_gdpval_tasks(dataset_dir: Path, max_steps: int = 250, limit: int | None = None) -> list[EvalTask]:
+def load_gdpval_tasks(
+    dataset_dir: Path, max_steps: int = 250, limit: int | None = None
+) -> tuple[list[EvalTask], dict[str, dict[str, Any]]]:
     import pyarrow.parquet as pq
 
     files = sorted((dataset_dir / "data").glob("*.parquet"))
@@ -95,20 +112,25 @@ def load_gdpval_tasks(dataset_dir: Path, max_steps: int = 250, limit: int | None
     if limit is not None and limit > 0:
         rows = rows[:limit]
     tasks: list[EvalTask] = []
+    by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
         refs = as_list(row.get("reference_files"))
+        golds = as_list(row.get("deliverable_files"))
+        norm_row = {**row, "reference_files": refs, "deliverable_files": golds}
+        tid = str(row["task_id"])
+        by_id[tid] = norm_row
         inputs = [(dataset_dir / rel).resolve() for rel in refs]
         container_refs = [f"/workspace/reference_files/{Path(rel).name}" for rel in refs]
         prompt = render_gdpval_prompt(row["prompt"], container_refs, max_steps=max_steps)
         tasks.append(
             EvalTask(
-                task_id=str(row["task_id"]),
+                task_id=tid,
                 prompt=prompt,
                 inputs=inputs,
                 meta={"sector": row.get("sector", ""), "occupation": row.get("occupation", ""), "raw_prompt": row["prompt"]},
             )
         )
-    return tasks
+    return tasks, by_id
 
 
 def load_jobbench_tasks(dataset_dir: Path, split: str = "main", limit: int | None = None) -> tuple[list[EvalTask], dict[str, Path]]:
@@ -135,6 +157,55 @@ def load_jobbench_tasks(dataset_dir: Path, split: str = "main", limit: int | Non
     return tasks, roots
 
 
+def load_workspace_bench_tasks(
+    dataset_dir: Path, workspaces_dir: Path | None = None, limit: int | None = None
+) -> list[EvalTask]:
+    meta_files = sorted(dataset_dir.glob("*/metadata.json"))
+    if meta_files:
+        if limit is not None and limit > 0:
+            meta_files = meta_files[:limit]
+        tasks: list[EvalTask] = []
+        for mp in meta_files:
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+            tid = str(meta.get("id") or meta.get("absolute_id") or mp.parent.name)
+            role = WORKSPACE_ROLES.get(meta.get("persona")) or WORKSPACE_ROLES.get(meta.get("file_system"))
+            raw_ws: Path | None = None
+            if role and workspaces_dir is not None:
+                cand = workspaces_dir / f"{role}_raw"
+                if not cand.is_dir():
+                    raise FileNotFoundError(
+                        f"Workspace-Bench persona directory {cand} not found; pass --workspaces-dir / "
+                        "WORKSPACE_BENCH_WORKSPACES pointing to extracted *_raw directories"
+                    )
+                raw_ws = cand.resolve()
+            overlays = [
+                {
+                    "src": str((mp.parent / str(item["stored_relpath"]).lstrip("/")).resolve()),
+                    "dst": str(item["target_path"]).lstrip("/"),
+                }
+                for item in (meta.get("data_manifest") or [])
+                if isinstance(item, dict) and isinstance(item.get("target_path"), str) and item.get("stored_relpath")
+            ]
+            tasks.append(
+                EvalTask(
+                    task_id=tid,
+                    prompt=render_workspace_bench_prompt(str(meta["task"])),
+                    meta={
+                        "persona": meta.get("persona"),
+                        "language": meta.get("language"),
+                        "raw_workspace": str(raw_ws) if raw_ws else None,
+                        "overlays": overlays,
+                    },
+                )
+            )
+        return tasks
+
+    rows = json.loads((dataset_dir / "tasks.json").read_text(encoding="utf-8"))
+    if limit is not None and limit > 0:
+        rows = rows[:limit]
+    return [EvalTask(task_id=str(r["id"]), prompt=render_workspace_bench_prompt(r["prompt"])) for r in rows]
+
+
 def stage_work_task(benchmark: str, task: EvalTask, task_dir: Path) -> Path:
     ws = task_dir / "workspace"
     if ws.exists():
@@ -155,9 +226,24 @@ def stage_work_task(benchmark: str, task: EvalTask, task_dir: Path) -> Path:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
     else:
-        (ws / "workdir" / "model_output").mkdir(parents=True, exist_ok=True)
+        workdir = ws / "workdir"
+        raw_ws = task.meta.get("raw_workspace") if task.meta else None
+        if raw_ws and Path(raw_ws).is_dir():
+            shutil.copytree(Path(raw_ws), workdir, symlinks=False, dirs_exist_ok=True)
+        else:
+            workdir.mkdir(parents=True, exist_ok=True)
+        for ov in (task.meta or {}).get("overlays") or []:
+            dst = workdir / ov["dst"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ov["src"], dst)
+        out_dir = workdir / "model_output"
+        if out_dir.is_dir():
+            shutil.rmtree(out_dir)
+        elif out_dir.exists():
+            out_dir.unlink()
+        out_dir.mkdir(parents=True, exist_ok=True)
         for src in task.inputs:
-            shutil.copyfile(src, ws / "workdir" / src.name)
+            shutil.copyfile(src, workdir / src.name)
     return ws
 
 
@@ -259,18 +345,19 @@ def run_work_task(
             "min_p": 0.0,
             "presence_penalty": 1.5,
             "repetition_penalty": 1.0,
-            "max_tokens": 65536,
+            "max_tokens": 32768,
             "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
         }
         spec = {
             "task_id": task.task_id,
             "prompt": task.prompt,
+            "workdir": str(ws / "workdir") if args.execution_mode == "local" else "/workspace/workdir",
             "model": args.model,
             "api_base": args.api_base,
             "sampling": sampling,
             "context_window": 262144,
             "max_steps": 500,
-            "wall_timeout_s": 7200,
+            "wall_timeout_s": 14400,
             "tools_enable": [],
             "tools_disable": ["web_search", "web_fetch", "deliver_files"],
             "use_deliver_files": False,
@@ -371,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only-generate", action="store_true")
     ap.add_argument("--only-grade", action="store_true")
     ap.add_argument("--regrade", action="store_true")
+    ap.add_argument("--jobbench-judge-script", default=os.environ.get("JOBBENCH_JUDGE_SCRIPT"))
+    ap.add_argument("--workspaces-dir", default=os.environ.get("WORKSPACE_BENCH_WORKSPACES"))
     args = ap.parse_args(argv)
 
     dataset_dir = Path(args.data).expanduser().resolve()
@@ -381,21 +470,39 @@ def main(argv: list[str] | None = None) -> int:
 
     jobbench_roots: dict[str, Path] = {}
     if args.benchmark == "gdpval":
-        tasks = load_gdpval_tasks(dataset_dir, max_steps=250, limit=args.limit)
-        only_gen = True  # GDPval headline Elo is computed across a model pool via work/gdpval_elo/pairwise.py
-        grade_fn = None
-        agg_fn = lambda grades, planned: {"planned_tasks": planned, "note": "Run work/gdpval_elo/pairwise.py fit for Elo ratings"}
+        tasks, gdpval_rows = load_gdpval_tasks(dataset_dir, max_steps=250, limit=args.limit)
+        gdpval_judge_image = os.environ.get("GDPVAL_JUDGE_IMAGE", "").strip()
+        if gdpval_judge_image and not args.only_generate:
+            only_gen = False
+            gdp_judge_model = os.environ.get("JUDGE_MODEL", "gpt-6.1-sol")
+            gdp_effort = os.environ.get("JUDGE_REASONING_EFFORT", "high")
+            grade_fn = lambda task, tdir, gdir: grade_gdpval_task(
+                task_id=task.task_id,
+                task_row=gdpval_rows[task.task_id],
+                dataset_dir=dataset_dir,
+                task_dir=tdir,
+                grade_dir=gdir,
+                judge_image=gdpval_judge_image,
+                judge_model=gdp_judge_model,
+                judge_api_base=judge_api_base,
+                judge_api_key=judge_key,
+                reasoning_effort=gdp_effort,
+            )
+            agg_fn = aggregate_gdpval
+        else:
+            only_gen = True  # GDPval headline Elo is computed across a model pool via work/gdpval_elo/pairwise.py
+            grade_fn = None
+            agg_fn = lambda grades, planned: {"planned_tasks": planned, "note": "Run work/gdpval_elo/pairwise.py fit for Elo ratings"}
     elif args.benchmark == "jobbench":
         jb_data_dir = dataset_dir / "data" if (dataset_dir / "data" / "main").is_dir() else dataset_dir
-        judge_script_env = os.environ.get("JOBBENCH_JUDGE_SCRIPT")
-        default_judge_script = jb_data_dir.parent / "eval" / "judge.py"
-        judge_script = (
-            Path(judge_script_env)
-            if judge_script_env
-            else (default_judge_script if default_judge_script.is_file() else None)
-        )
+        cand_scripts = [
+            Path(args.jobbench_judge_script).expanduser() if args.jobbench_judge_script else None,
+            jb_data_dir.parent / "eval" / "judge.py",
+            jb_data_dir.parent / "code" / "job-bench-eval" / "eval" / "judge.py",
+        ]
+        judge_script = next((p for p in cand_scripts if p is not None and p.is_file()), None)
         tasks, jobbench_roots = load_jobbench_tasks(jb_data_dir, split="main", limit=args.limit)
-        only_gen = args.only_generate or judge_script is None
+        only_gen = args.only_generate or (judge_script is None and not args.only_grade)
         grade_fn = (
             None
             if only_gen
@@ -412,13 +519,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         agg_fn = aggregate_jobbench
     else:
-        rows = json.loads((dataset_dir / "tasks.json").read_text(encoding="utf-8"))
-        if args.limit:
-            rows = rows[: args.limit]
-        tasks = [
-            EvalTask(task_id=str(r["id"]), prompt=render_workspace_bench_prompt(r["prompt"]))
-            for r in rows
-        ]
+        ws_dir = Path(args.workspaces_dir).expanduser().resolve() if args.workspaces_dir else None
+        tasks = load_workspace_bench_tasks(dataset_dir, workspaces_dir=ws_dir, limit=args.limit)
         only_gen = True
         grade_fn = None
         agg_fn = lambda grades, planned: {"planned_tasks": planned}

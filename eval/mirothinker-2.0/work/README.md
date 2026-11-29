@@ -30,7 +30,8 @@ python run.py \
   --api-base http://localhost:8000/v1 \
   --output-dir runs/gdpval
 
-# JobBench (automatically runs eval/judge.py when JUDGE_API_KEY is set)
+# JobBench (automatically runs job-bench-eval/eval/judge.py when JUDGE_API_KEY / OPENROUTER_API_KEY is set;
+# optionally set JOBBENCH_JUDGE_SCRIPT, JOBBENCH_JUDGE_PYTHON, or JOBBENCH_JUDGE_IMAGE)
 export SERPER_API_KEY=... JINA_API_KEY=... JUDGE_API_KEY=...
 python run.py \
   --benchmark jobbench \
@@ -38,6 +39,15 @@ python run.py \
   --model miromind-ai/MiroThinker-2.0-preview \
   --api-base http://localhost:8000/v1 \
   --output-dir runs/jobbench
+
+# Workspace-Bench Lite (point --data at task_lite_clean_en and WORKSPACE_BENCH_WORKSPACES at extracted *_raw dirs)
+export WORKSPACE_BENCH_WORKSPACES=/path/to/workspaces-en
+python run.py \
+  --benchmark workspace_bench_lite \
+  --data /path/to/task_lite_clean_en \
+  --model miromind-ai/MiroThinker-2.0-preview \
+  --api-base http://localhost:8000/v1 \
+  --output-dir runs/workspace_bench_lite
 ```
 
 To fit GDPval Elo ratings from a JSONL file of pairwise judge verdicts (default anchors: `qwen3.6-35b-a3b` and `qwen3.8-27b-medium`, customizable via `--pool`):

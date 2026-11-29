@@ -408,6 +408,8 @@ def main() -> int:
 
     spec = json.loads((control / "spec.json").read_text(encoding="utf-8"))
     task_id = spec["task_id"]
+    agent_workdir = Path(spec.get("workdir") or workspace).resolve()
+    agent_workdir.mkdir(parents=True, exist_ok=True)
     max_steps = int(spec.get("max_steps") or 0)
     wall = float(spec.get("wall_timeout_s") or 0)
     (control / "task.txt").write_text(spec["prompt"], encoding="utf-8")
@@ -466,7 +468,7 @@ def main() -> int:
         mod_spec.loader.exec_module(launcher)
         part_id = launcher.safe_name(task_id) if hasattr(launcher, "safe_name") else task_id
         partition = state_root / f"instance-{part_id}"
-        transcript = launcher.session_file(partition, workspace, task_id)
+        transcript = launcher.session_file(partition, agent_workdir, task_id)
 
         prompt_file = control / "task.txt"
         continue_msg = spec.get("continue_message")
@@ -484,7 +486,7 @@ def main() -> int:
                     "--prompt-file",
                     str(prompt_file),
                     "--workspace",
-                    str(workspace),
+                    str(agent_workdir),
                     "--session",
                     task_id,
                     "--timeout",
@@ -493,7 +495,7 @@ def main() -> int:
                 try:
                     res = subprocess.run(
                         cmd,
-                        cwd=workspace,
+                        cwd=agent_workdir,
                         env=env,
                         stdout=log,
                         stderr=subprocess.STDOUT,
