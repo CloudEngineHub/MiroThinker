@@ -891,18 +891,56 @@ def _text_lines(d: Path) -> set[str]:
     return out
 
 
-def build_identity(tasks_dir: Path, benchmark: str, version: str, owners: list[str], repos: list[str],
-                   segments: list[str], suffix: str = "__r1", sites: list[str] | None = None) -> dict:
-    tasks = sorted(d.name[: -len(suffix)] if suffix and d.name.endswith(suffix) else d.name
-                   for d in tasks_dir.iterdir() if d.is_dir() and (not suffix or d.name.endswith(suffix)))
+def _is_task_dir(d: Path) -> bool:
+    return d.is_dir() and ((d / "task.toml").is_file() or (d / "instruction.md").is_file())
+
+
+def discover_task_dirs(root: Path, suffix: str = "") -> tuple[Path, list[str]]:
+    """Resolve `<root>` or `<root>/tasks` structurally and return `(tasks_dir, sorted_task_ids)`."""
+    matches = lambda base: sorted(  # noqa: E731
+        d.name[: -len(suffix)] if suffix and d.name.endswith(suffix) else d.name
+        for d in base.iterdir()
+        if _is_task_dir(d) and (not suffix or d.name.endswith(suffix))
+    )
+    direct = matches(root) if root.is_dir() else []
+    if direct:
+        return root, direct
+    sub = root / "tasks"
+    if sub.is_dir():
+        return sub, matches(sub)
+    return root, []
+
+
+def build_identity(
+    tasks_dir: Path,
+    benchmark: str = "",
+    version: str = "",
+    owners: list[str] | None = None,
+    repos: list[str] | None = None,
+    segments: list[str] | None = None,
+    suffix: str = "",
+    sites: list[str] | None = None,
+    policy_path: Path | None = None,
+) -> dict:
+    defaults: dict = {}
+    if policy_path and Path(policy_path).is_file():
+        defaults = json.loads(Path(policy_path).read_text(encoding="utf-8")).get("identity_defaults") or {}
+    benchmark = benchmark or str(defaults.get("benchmark", ""))
+    version = version or str(defaults.get("version", ""))
+    sites = list(defaults.get("sites", [])) if sites is None else list(sites)
+    owners = list(defaults.get("owners", [])) if owners is None else list(owners)
+    repos = list(defaults.get("repos", [])) if repos is None else list(repos)
+    segments = list(defaults.get("segments", [])) if segments is None else list(segments)
+
+    resolved_dir, tasks = discover_task_dirs(Path(tasks_dir), suffix=suffix)
     canaries, per = set(), {}
     for t in tasks:
-        d = tasks_dir / (t + suffix)
+        d = resolved_dir / (t + suffix)
         for p in d.rglob("*"):
             if p.is_file() and p.stat().st_size < 2_000_000:
                 canaries |= set(re.findall(r"canary GUID ([0-9a-f-]{36})", p.read_text(errors="replace")))
-        given = _text_lines(d / "environment") | {_norm_line(x) for x in
-                                                  (d / "instruction.md").read_text(errors="replace").splitlines()}
+        instr_lines = (d / "instruction.md").read_text(errors="replace").splitlines() if (d / "instruction.md").is_file() else []
+        given = _text_lines(d / "environment") | {_norm_line(x) for x in instr_lines}
         per[t] = (_text_lines(d / "solution") | _text_lines(d / "tests")) - given
     seen: dict[str, int] = {}
     for lines in per.values():
@@ -910,27 +948,39 @@ def build_identity(tasks_dir: Path, benchmark: str, version: str, owners: list[s
             seen[ln] = seen.get(ln, 0) + 1
     fps = {t: sorted({line_hash(ln) for ln in lines if seen[ln] == 1 and not any(c in ln for c in canaries)})
            for t, lines in per.items()}
-    return {"benchmark": benchmark, "version": version, "sites": sites or [], "owners": owners, "repos": repos,
+    return {"benchmark": benchmark, "version": version, "sites": sites, "owners": owners, "repos": repos,
             "segments": segments,
             "tasks": tasks, "canaries": sorted(canaries), "fingerprints": {t: v for t, v in fps.items() if v}}
 
 
 def main(argv=None) -> int:
     import argparse
+    default_policy = Path(__file__).resolve().parent / "policy.json"
     ap = argparse.ArgumentParser(description="build a benchmark identity for the egress interceptor")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build-identity")
     b.add_argument("tasks_dir")
     b.add_argument("out")
-    b.add_argument("--benchmark", required=True)
-    b.add_argument("--version", required=True)
-    b.add_argument("--owner", action="append", default=[])
-    b.add_argument("--repo", action="append", default=[])
-    b.add_argument("--segment", action="append", default=[])
-    b.add_argument("--site", action="append", default=[])
-    b.add_argument("--suffix", default="__r1", help="task directory suffix of the copy to read (tasks_x3 layout)")
+    b.add_argument("--policy", default=str(default_policy) if default_policy.is_file() else "")
+    b.add_argument("--benchmark", default="")
+    b.add_argument("--version", default="")
+    b.add_argument("--owner", action="append", default=None)
+    b.add_argument("--repo", action="append", default=None)
+    b.add_argument("--segment", action="append", default=None)
+    b.add_argument("--site", action="append", default=None)
+    b.add_argument("--suffix", default="", help="optional task directory suffix (default: none)")
     a = ap.parse_args(argv)
-    d = build_identity(Path(a.tasks_dir), a.benchmark, a.version, a.owner, a.repo, a.segment, a.suffix, a.site)
+    d = build_identity(
+        Path(a.tasks_dir),
+        a.benchmark,
+        a.version,
+        a.owner,
+        a.repo,
+        a.segment,
+        a.suffix,
+        a.site,
+        policy_path=Path(a.policy) if a.policy else None,
+    )
     Path(a.out).write_text(json.dumps(d, indent=1) + "\n")
     print(f"{a.out}: {len(d['tasks'])} tasks, {len(d['canaries'])} canaries, "
           f"{sum(len(v) for v in d['fingerprints'].values())} fingerprint lines over {len(d['fingerprints'])} tasks")

@@ -98,5 +98,31 @@
     "marginlab.ai"
    ]
   }
- ]
+ ],
+ "identity_defaults": {
+  "benchmark": "terminal-bench",
+  "version": "2.1",
+  "sites": [
+   "tbench.ai",
+   "harborframework.com",
+   "marginlab.ai"
+  ],
+  "owners": [
+   "harbor-framework",
+   "laude-institute"
+  ],
+  "repos": [
+   "hkuds/upskill",
+   "letta-ai/recovery-bench",
+   "ore124/harness-runtime",
+   "theseus-labs-rsi/env-rethink"
+  ],
+  "segments": [
+   "terminal-bench",
+   "terminal_bench",
+   "terminalbench",
+   "tb_harbor",
+   "tb-harbor"
+  ]
+ }
 }

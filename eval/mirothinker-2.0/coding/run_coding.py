@@ -6,19 +6,15 @@ from __future__ import annotations
 import argparse
 import copy
 import gzip
-import http.server
 import json
 import os
 import shlex
 import shutil
-import socketserver
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -27,16 +23,71 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from coding.egress_proxy import controller as egress_ctl  # noqa: E402
+from coding.egress_proxy import controller as egress_ctl, leakrules as egress_leakrules  # noqa: E402
 from coding.graders.swe_pro_v2 import DockerBox, SYSCTLS, aggregate_swe_pro_v2, grade_swe_pro_v2_task  # noqa: E402
 from coding.graders.swe_verified_grade import PACKAGES, scrub_script  # noqa: E402
 from coding.graders.terminal_bench import aggregate_terminal_bench, grade_terminal_bench_task  # noqa: E402
 from common.runner import EvalTask, run_batch, write_json  # noqa: E402
 from common.stats import bootstrap_ci  # noqa: E402
+from common.unix_forwarder import UnixModelForwarder, resolve_shared_tmp_root  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
 HOOKS = HERE / "runtime_hooks"
+DEFAULT_POLICY = HERE / "egress_proxy" / "policy.json"
+_IDENTITY_LOCK = threading.Lock()
+
+
+def ensure_tb21_identity(run_dir: Path, tasks_dir: Path) -> str:
+    out = run_dir / "egress" / "tb21_identity.json"
+    with _IDENTITY_LOCK:
+        if not out.is_file():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            ident = egress_leakrules.build_identity(tasks_dir, policy_path=DEFAULT_POLICY)
+            out.write_text(json.dumps(ident, indent=1) + "\n", encoding="utf-8")
+    return str(out)
+
+
+def preflight_coding(
+    *,
+    benchmark: str,
+    execution_mode: str,
+    raven_root: Path,
+    dataset_path: Path,
+    run_dir: Path,
+    tasks: list[EvalTask],
+) -> None:
+    cfg = raven_root / "harnesses" / "mirothinker2" / "raven-code" / "config.eval.json"
+    if not cfg.is_file():
+        raise RuntimeError(
+            f"Raven-Code harness config not found at {cfg}. "
+            "Ensure RAVEN_ROOT points to EverMind-AI/Raven on branch feat/mirothinker2_harness."
+        )
+    if execution_mode != "docker":
+        return
+    resolve_shared_tmp_root(prefix="mt2c", sock_filename="m.sock")
+    chk = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=30)
+    if chk.returncode != 0:
+        raise RuntimeError(f"Docker daemon is not reachable: {chk.stderr.strip()[-300:]}")
+    if benchmark == "terminal_bench_2_1" and any(t.meta.get("allow_internet", True) for t in tasks):
+        egress_mode = os.environ.get("TB21_EGRESS_MODE", "enforce")
+        if egress_mode != "off":
+            egress_upstream = os.environ.get("HTTPS_PROXY", "")
+            egress_identity = os.environ.get("TB21_IDENTITY_JSON", "")
+            egress_tls = bool(egress_identity) or os.environ.get("TB21_EGRESS_TLS") == "1"
+            if egress_tls and not egress_identity:
+                egress_identity = ensure_tb21_identity(run_dir, dataset_path)
+            egress_ctl.preflight(
+                {
+                    "mode": egress_mode,
+                    "tls": egress_tls,
+                    "upstream": egress_upstream,
+                    "policy": str(DEFAULT_POLICY),
+                    "identity": str(Path(egress_identity)) if egress_tls and egress_identity else None,
+                    "routes": {},
+                    "direct": [],
+                }
+            )
 
 RAVEN_CODE_SWITCHES = {
     "RAVEN_SUBAGENT": "1",
@@ -122,75 +173,6 @@ def build_raven_code_config(
         }
     }
     return cfg
-
-
-class HostUnixModelForwarder:
-    """Host Unix-domain HTTP server bridging isolated containers (`--network none` or internal egress) to `--api-base`."""
-
-    def __init__(self, socket_path: Path, upstream_api_base: str, api_key: str):
-        self.socket_path = socket_path
-        self.upstream = upstream_api_base.rstrip("/")
-        self.api_key = api_key
-        socket_path.parent.mkdir(parents=True, exist_ok=True)
-        socket_path.unlink(missing_ok=True)
-        owner = self
-
-        class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-            daemon_threads = True
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-            def do_GET(self) -> None:
-                self._forward()
-
-            def do_POST(self) -> None:
-                self._forward()
-
-            def _forward(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length) if length else None
-                rel = self.path[3:] if self.path.startswith("/v1") else self.path
-                headers = {
-                    k: v
-                    for k, v in self.headers.items()
-                    if k.lower() not in ("host", "content-length", "authorization", "connection", "accept-encoding")
-                }
-                if owner.api_key:
-                    headers["Authorization"] = "Bearer " + owner.api_key
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                req = urllib.request.Request(owner.upstream + rel, data=body, headers=headers, method=self.command)
-                try:
-                    resp = opener.open(req, timeout=3600)
-                except urllib.error.HTTPError as exc:
-                    resp = exc
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                with resp:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                self.close_connection = True
-
-        self.server = ThreadingUnixServer(str(socket_path), Handler)
-        os.chmod(socket_path, 0o666)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.socket_path.unlink(missing_ok=True)
 
 
 def parse_kv(text: str) -> dict[str, str]:
@@ -556,13 +538,15 @@ def run_coding_task_docker(
     egress_tls = bool(egress_identity) or os.environ.get("TB21_EGRESS_TLS") == "1"
     if benchmark == "terminal_bench_2_1" and task.meta.get("allow_internet", True):
         if egress_mode != "off":
+            if egress_tls and not egress_identity:
+                egress_identity = ensure_tb21_identity(run_dir, Path(task.meta["task_dir"]).parent)
             egress = egress_ctl.acquire(
                 run_dir,
                 {
                     "mode": egress_mode,
                     "tls": egress_tls,
                     "upstream": egress_upstream,
-                    "policy": str(HERE / "egress_proxy" / "policy.json"),
+                    "policy": str(DEFAULT_POLICY),
                     "identity": str(Path(egress_identity)) if egress_tls and egress_identity else None,
                     "routes": {},
                     "direct": [],
@@ -587,11 +571,10 @@ def run_coding_task_docker(
     if benchmark == "swe_verified" and task.meta.get("repo") in PACKAGES:
         extra_Prep.append(scrub_script(PACKAGES[task.meta["repo"]]))
 
-    sock_root = Path(os.environ.get("MT2_DOCKER_SHARED_TMP", "/var/tmp"))
-    sock_dir = sock_root / f"mt2c-{os.getpid()}-{uuid.uuid4().hex[:6]}"
-    sock_path = sock_dir / "m.sock"
-    forwarder = HostUnixModelForwarder(sock_path, args.api_base, api_key)
-    forwarder.start()
+    forwarder = UnixModelForwarder.create(
+        prefix="mt2c", upstream_api_base=args.api_base, api_key=api_key, sock_filename="m.sock"
+    )
+    sock_dir = forwarder.sock_dir
 
     cname = f"mt2-code-{task.task_id[:36]}-{uuid.uuid4().hex[:6]}".lower().replace("_", "-")
     t0 = time.monotonic()
@@ -785,7 +768,6 @@ def run_coding_task_docker(
     finally:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
         forwarder.close()
-        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def grade_swe_verified_task(
@@ -931,6 +913,14 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.output_dir).resolve()
     gen_fn = None
     if not args.only_grade:
+        preflight_coding(
+            benchmark=args.benchmark,
+            execution_mode=args.execution_mode,
+            raven_root=raven_root,
+            dataset_path=dataset_path,
+            run_dir=out_dir,
+            tasks=tasks,
+        )
         if args.execution_mode == "local":
             gen_fn = lambda task, tdir: run_coding_task_local(
                 benchmark=args.benchmark,

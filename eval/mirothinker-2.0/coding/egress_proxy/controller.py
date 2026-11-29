@@ -110,19 +110,31 @@ def normalized(settings: dict) -> dict:
 
 
 def host_settings(tls: bool) -> dict:
+    image = os.environ.get(IMAGE_ENV) or DEFAULT_IMAGE
     out: dict = {
-        "image": os.environ.get(IMAGE_ENV) or DEFAULT_IMAGE,
+        "image": image,
         "block": os.environ.get(BLOCK_ENV) or DEFAULT_BLOCK,
         "mitm_venv": None,
     }
     if tls:
         venv = os.environ.get(VENV_ENV) or ""
-        if not venv or not (Path(venv) / "bin" / "mitmdump").exists():
+        if not venv or not (Path(venv).expanduser() / "bin" / "mitmdump").exists():
             raise RuntimeError(
-                f"egress tls: {VENV_ENV} must name a venv containing mitmdump compatible with {out['image']}"
+                f"egress tls requires {VENV_ENV} pointing to a {image}-compatible venv with mitmdump.\n"
+                f"Build one once with:\n"
+                f"  docker run --rm -v /var/tmp/mt2-mitm-venv:/venv {image} "
+                f"sh -c 'python3 -m venv /venv && /venv/bin/pip install \"mitmproxy>=11.0.0\"'\n"
+                f"  export {VENV_ENV}=/var/tmp/mt2-mitm-venv"
             )
-        out["mitm_venv"] = str(Path(venv).resolve())
+        out["mitm_venv"] = str(Path(venv).expanduser().resolve())
     return out
+
+
+def preflight(settings: dict) -> dict:
+    """Validate egress settings and host TLS prerequisites upfront before batch execution."""
+    s = normalized(settings)
+    host_settings(s["tls"])
+    return s
 
 
 def ensure_network(name: str, block: str) -> str:

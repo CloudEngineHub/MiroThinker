@@ -44,3 +44,26 @@ python run.py \
   --api-base http://localhost:8000/v1 \
   --output-dir runs/swe_verified
 ```
+
+## Terminal-Bench 2.1 Egress Policy & TLS Inspection
+
+By default (`TB21_EGRESS_MODE=enforce`), Terminal-Bench 2.1 runs each task on an isolated internal Docker subnet routed through `egress_proxy/proxy.py` (`policy.json`) to block benchmark sites and archives while allowing package installs.
+
+To additionally enable Layer-2/3 HTTPS path, canary, and task-fingerprint inspection via `mitmdump` (`TB21_EGRESS_TLS=1`):
+
+```bash
+# 1. Build a python:3.12-slim compatible mitmproxy venv once on the host
+docker run --rm -v /var/tmp/mt2-mitm-venv:/venv python:3.12-slim \
+  sh -c 'python3 -m venv /venv && /venv/bin/pip install "mitmproxy>=11.0.0"'
+
+# 2. Run with TLS inspection (task identity JSON is auto-built from --data if TB21_IDENTITY_JSON is unset)
+export HTTPS_PROXY=http://your-outbound-proxy:port
+export CODE_EGRESS_MITM_VENV=/var/tmp/mt2-mitm-venv
+export TB21_EGRESS_TLS=1
+```
+
+You can also pre-build or inspect a benchmark identity file directly:
+
+```bash
+python -m coding.egress_proxy.leakrules build-identity /path/to/terminal-bench-2.1 tb21_identity.json
+```

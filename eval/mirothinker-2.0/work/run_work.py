@@ -5,16 +5,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-import http.client
 import json
 import os
 import shutil
-import socketserver
 import subprocess
 import sys
-import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common.runner import EvalTask, run_batch, write_json  # noqa: E402
+from common.unix_forwarder import UnixModelForwarder, resolve_shared_tmp_root  # noqa: E402
 from work.graders.jobbench import aggregate_jobbench, grade_jobbench_task  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -72,75 +68,23 @@ def render_workspace_bench_prompt(task_text: str) -> str:
     return tmpl.replace("{task}", task_text)
 
 
-class UnixModelBridge:
-    """Host-side Unix-domain HTTP forwarder allowing ``--network none`` containers to reach the model endpoint."""
-
-    def __init__(self, socket_path: Path, upstream_api_base: str, api_key: str):
-        self.socket_path = socket_path
-        self.upstream = upstream_api_base.rstrip("/")
-        self.api_key = api_key
-        socket_path.parent.mkdir(parents=True, exist_ok=True)
-        socket_path.unlink(missing_ok=True)
-        owner = self
-
-        class ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-            daemon_threads = True
-
-        class Handler(http.server.BaseHTTPRequestHandler):  # type: ignore[name-defined]
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-            def do_GET(self) -> None:
-                self._forward()
-
-            def do_POST(self) -> None:
-                self._forward()
-
-            def _forward(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length) if length else None
-                rel = self.path[3:] if self.path.startswith("/v1") else self.path
-                headers = {
-                    k: v
-                    for k, v in self.headers.items()
-                    if k.lower() not in ("host", "content-length", "authorization", "connection", "accept-encoding")
-                }
-                if owner.api_key:
-                    headers["Authorization"] = "Bearer " + owner.api_key
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                req = urllib.request.Request(owner.upstream + rel, data=body, headers=headers, method=self.command)
-                try:
-                    resp = opener.open(req, timeout=3600)
-                except urllib.error.HTTPError as exc:
-                    resp = exc
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                with resp:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                self.close_connection = True
-
-        import http.server  # noqa: F811
-
-        self.server = ThreadingUnixStreamServer(str(socket_path), Handler)
-        os.chmod(socket_path, 0o666)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.socket_path.unlink(missing_ok=True)
+def preflight_work(*, execution_mode: str, docker_image: str, raven_root: str | None) -> None:
+    if raven_root:
+        cfg = Path(raven_root).expanduser().resolve() / "harnesses" / "mirothinker2" / "raven-work" / "config.eval.json"
+        if not cfg.is_file():
+            raise RuntimeError(
+                f"Raven-Work harness config not found at {cfg}. "
+                "Ensure RAVEN_ROOT points to EverMind-AI/Raven on branch feat/mirothinker2_harness."
+            )
+    if execution_mode != "docker":
+        return
+    resolve_shared_tmp_root(prefix="mt2w", sock_filename="model.sock")
+    chk = subprocess.run(["docker", "image", "inspect", docker_image], capture_output=True, text=True, timeout=30)
+    if chk.returncode != 0:
+        raise RuntimeError(
+            f"Work Docker image {docker_image!r} not found locally. Build it from eval/mirothinker-2.0/:\n"
+            f"  docker build -f work/Dockerfile.raven-work -t {docker_image} ."
+        )
 
 
 def load_gdpval_tasks(dataset_dir: Path, max_steps: int = 250, limit: int | None = None) -> list[EvalTask]:
@@ -374,8 +318,6 @@ def run_work_task(
                 pass
 
     bridge = None
-    sock_root = Path(os.environ.get("MT2_DOCKER_SHARED_TMP", "/var/tmp"))
-    sock_dir = sock_root / f"mt2w-{os.getpid()}-{task.task_id[:16]}"
     try:
         cmd = [
             "docker",
@@ -396,10 +338,17 @@ def run_work_task(
         if args.raven_root:
             cmd += ["-v", f"{Path(args.raven_root).resolve()}:/opt/raven:ro"]
         if offline:
-            sock_path = sock_dir / "model.sock"
-            bridge = UnixModelBridge(sock_path, args.api_base, api_key)
-            bridge.start()
-            cmd += ["--network", "none", "-v", f"{sock_dir}:/model_sock", "-e", "MODEL_UNIX_SOCKET=/model_sock/model.sock"]
+            bridge = UnixModelForwarder.create(
+                prefix="mt2w", upstream_api_base=args.api_base, api_key=api_key, sock_filename="model.sock"
+            )
+            cmd += [
+                "--network",
+                "none",
+                "-v",
+                f"{bridge.sock_dir}:/model_sock",
+                "-e",
+                "MODEL_UNIX_SOCKET=/model_sock/model.sock",
+            ]
         else:
             cmd += ["--add-host", "host.docker.internal:host-gateway"]
             for key in ("SERPER_API_KEY", "JINA_API_KEY"):
@@ -414,7 +363,6 @@ def run_work_task(
     finally:
         if bridge:
             bridge.close()
-            shutil.rmtree(sock_dir, ignore_errors=True)
     entry_meta = control / "_entry_meta.json"
     if entry_meta.is_file():
         return json.loads(entry_meta.read_text(encoding="utf-8"))
@@ -487,6 +435,13 @@ def main(argv: list[str] | None = None) -> int:
         only_gen = True
         grade_fn = None
         agg_fn = lambda grades, planned: {"planned_tasks": planned}
+
+    if not args.only_grade:
+        preflight_work(
+            execution_mode=args.execution_mode,
+            docker_image=args.docker_image,
+            raven_root=args.raven_root,
+        )
 
     summary = run_batch(
         run_dir=Path(args.output_dir),
