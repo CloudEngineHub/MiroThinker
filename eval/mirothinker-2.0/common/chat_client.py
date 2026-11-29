@@ -113,6 +113,14 @@ def preflight_endpoint(endpoint: ModelEndpoint, sampling: dict) -> dict:
     }
 
 
+def _extract_message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return ""
+
+
 def judge_chat(judge: dict, messages: list[dict]) -> dict:
     """Single LLM-judge chat completion with exponential backoff retries.
 
@@ -131,7 +139,8 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
     headers = {"Content-Type": "application/json", "User-Agent": "openai-python/1.0"}
     if judge.get("api_key"):
         headers["Authorization"] = "Bearer " + str(judge["api_key"])
-    attempts, last = int(judge.get("attempts", 3)), None
+    attempts, last = int(judge.get("attempts", 5)), None
+    backoff_base = float(judge.get("backoff_base_s", 3.0))
     for attempt in range(1, attempts + 1):
         req = urllib.request.Request(
             api_base + "/chat/completions",
@@ -143,8 +152,8 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
             with urllib.request.urlopen(req, timeout=float(judge.get("timeout_s", 300))) as resp:
                 data = json.loads(resp.read())
             choice = data["choices"][0]
-            text = (choice.get("message") or {}).get("content")
-            if not (text or "").strip() or choice.get("finish_reason") == "length":
+            text = _extract_message_text((choice.get("message") or {}).get("content"))
+            if not text.strip() or choice.get("finish_reason") == "length":
                 raise ValueError(
                     f"judge reply empty or truncated (finish_reason={choice.get('finish_reason')!r}): "
                     f"{json.dumps(data)[:300]}"
@@ -159,6 +168,6 @@ def judge_chat(judge: dict, messages: list[dict]) -> dict:
             last = f"judge HTTP {exc.code}: {exc.read()[:300]!r}"
         except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             last = f"judge call failed: {type(exc).__name__}: {exc}"
-        if attempt < attempts:
-            time.sleep(min(60.0, 5.0 * 2 ** (attempt - 1)))
+        if attempt < attempts and backoff_base > 0:
+            time.sleep(min(60.0, backoff_base * 2 ** (attempt - 1)))
     raise JudgeError(last or "judge call failed")

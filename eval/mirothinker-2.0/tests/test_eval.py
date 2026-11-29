@@ -447,3 +447,53 @@ def test_dockerbox_put_non_nesting_and_proxy_single_exchange(tmp_path: Path, mon
 
     raw_resp = asyncio.run(_run_http_exchange())
     assert raw_resp.endswith(b"\r\n\r\nok")
+
+
+def test_short_answer_judge_retries_transient_empty_replies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import io
+    import urllib.request
+    from deep_research.grade_short_answer import ShortAnswerBenchmark
+
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text(
+        json.dumps({"qid": "q1", "question": "What is 2+2?", "answer": "4"}) + "\n",
+        encoding="utf-8",
+    )
+    bench = ShortAnswerBenchmark(
+        benchmark="xbench_deepsearch",
+        tasks_file=tasks_file,
+        judge={"api_base": "http://127.0.0.1:9/v1", "api_key": "k", "backoff_base_s": 0.0},
+    )
+    assert bench.judge["attempts"] == 5
+
+    replies = [
+        {"choices": [{"message": {"content": ""}}]},
+        {"choices": [{"message": {"content": ""}}]},
+        {"choices": [{"message": {"content": [{"type": "text", "text": '{"correct": true, "why": "exact"}'}]}}]},
+    ]
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._buf = io.BytesIO(body)
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def fake_urlopen(_req, timeout=None):
+        nonlocal calls
+        payload = replies[calls]
+        calls += 1
+        return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    res = bench.judge_equivalence("What is 2+2?", "4", "Four (4)")
+    assert res["correct"] is True
+    assert res["attempt"] == 3
+    assert calls == 3

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from common.chat_client import JudgeError  # noqa: E402
+from common.chat_client import JudgeError, _extract_message_text  # noqa: E402
 from common.runner import EvalTask, read_json, write_json  # noqa: E402
 from common.stats import bootstrap_ci  # noqa: E402
 
@@ -156,7 +157,8 @@ class ShortAnswerBenchmark:
             "temperature": 0.0,
             "max_tokens": 4096,
             "timeout_s": 300.0,
-            "attempts": 2,
+            "attempts": 5,
+            "backoff_base_s": 3.0,
         }
         self.judge = {**default_judge, **(judge or {})}
         self._gold: dict[str, str] = {}
@@ -203,7 +205,8 @@ class ShortAnswerBenchmark:
             "User-Agent": "openai-python/1.0",
             "Authorization": "Bearer " + str(self.judge.get("api_key") or ""),
         }
-        attempts, last = int(self.judge.get("attempts", 2)), None
+        attempts, last = int(self.judge.get("attempts", 5)), None
+        backoff_base = float(self.judge.get("backoff_base_s", 3.0))
         for attempt in range(1, attempts + 1):
             req = urllib.request.Request(
                 api_base + "/chat/completions",
@@ -214,7 +217,8 @@ class ShortAnswerBenchmark:
             try:
                 with urllib.request.urlopen(req, timeout=float(self.judge.get("timeout_s", 300))) as resp:
                     data = json.loads(resp.read())
-                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                choice = (data.get("choices") or [{}])[0]
+                text = _extract_message_text((choice.get("message") or {}).get("content"))
                 parsed = parse_json_loose(text)
                 if parsed is None or "correct" not in parsed:
                     last = f"judge reply holds no {{\"correct\": ...}} JSON: {text[-300:]!r}"
@@ -228,10 +232,20 @@ class ShortAnswerBenchmark:
                     }
             except urllib.error.HTTPError as exc:
                 last = f"judge HTTP {exc.code}: {exc.read()[:300]!r}"
-            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, OSError) as exc:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                ConnectionError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+                OSError,
+            ) as exc:
                 last = f"judge call failed: {type(exc).__name__}: {exc}"
-            if attempt < attempts:
-                time.sleep(2.0 * attempt)
+            if attempt < attempts and backoff_base > 0:
+                time.sleep(min(60.0, backoff_base * 2 ** (attempt - 1)))
         raise JudgeError(last or "judge call failed")
 
     def grade(self, task: EvalTask, task_dir: Path, grade_dir: Path) -> dict[str, Any]:

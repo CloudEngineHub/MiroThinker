@@ -85,15 +85,18 @@ def run_batch(
     breaker_lock = threading.Lock()
     any_succeeded = False
     consecutive_infra = 0
+    breaker_error: RuntimeError | None = None
 
     def _record_generation_outcome(tid: str, meta: dict) -> None:
-        nonlocal any_succeeded, consecutive_infra
+        nonlocal any_succeeded, consecutive_infra, breaker_error
         with breaker_lock:
             if generation_done(meta):
                 any_succeeded = True
                 consecutive_infra = 0
                 return
             cat = (meta.get("failure") or {}).get("category")
+            if cat == "aborted":
+                return
             if cat in ("environment", "model_service"):
                 consecutive_infra += 1
                 if (
@@ -102,10 +105,11 @@ def run_batch(
                     and consecutive_infra >= max_consecutive_infra_failures
                 ):
                     abort_event.set()
-                    raise RuntimeError(
-                        f"Circuit breaker tripped after {consecutive_infra} consecutive {cat!r} failures "
-                        f"with 0 completed tasks (last task {tid}: {meta.get('error')})"
-                    )
+                    if breaker_error is None:
+                        breaker_error = RuntimeError(
+                            f"Circuit breaker tripped after {consecutive_infra} consecutive {cat!r} failures "
+                            f"with 0 completed tasks (last task {tid}: {meta.get('error')})"
+                        )
             else:
                 consecutive_infra = 0
 
@@ -115,6 +119,7 @@ def run_batch(
         tdir.mkdir(parents=True, exist_ok=True)
         existing = read_json(tdir / "_meta.json")
         if generation_done(existing):
+            _record_generation_outcome(task.task_id, existing)
             return task.task_id, existing  # type: ignore[return-value]
         last_meta: dict = {}
         for attempt in range(1, max_attempts + 1):
@@ -134,6 +139,7 @@ def run_batch(
                 break
             if attempt < max_attempts:
                 abort_event.wait(min(30.0, 2.0**attempt))
+        _record_generation_outcome(task.task_id, last_meta)
         return task.task_id, last_meta
 
     def _grade_one(task: EvalTask) -> dict:
@@ -186,7 +192,8 @@ def run_batch(
                     status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
                     if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
                         print(f"[task {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
-                    _record_generation_outcome(tid, meta)
+                    if breaker_error is not None:
+                        raise breaker_error
             except BaseException:
                 abort_event.set()
                 for pending in futs:
@@ -214,11 +221,16 @@ def run_batch(
             try:
                 for fut in concurrent.futures.as_completed(futs):
                     tid, meta = fut.result()
+                    if (meta.get("failure") or {}).get("category") == "aborted":
+                        if breaker_error is not None:
+                            raise breaker_error
+                        continue
                     done_count += 1
                     status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
                     if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
                         print(f"[generate {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
-                    _record_generation_outcome(tid, meta)
+                    if breaker_error is not None:
+                        raise breaker_error
             except BaseException:
                 abort_event.set()
                 for pending in futs:
