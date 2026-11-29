@@ -282,6 +282,8 @@ def load_terminal_bench_tasks(tasks_dir: Path, limit: int | None = None, task_id
         cfg = tomllib.loads((tdir / "task.toml").read_text(encoding="utf-8"))
         env = cfg.get("environment") or {}
         verifier = cfg.get("verifier") or {}
+        v_mult = float(os.environ.get("TB21_VERIFIER_TIMEOUT_MULTIPLIER", "2.0"))
+        storage_mb = _parse_memory_mb({"memory_mb": env.get("storage_mb", 10240)}, 10240)
         tasks.append(
             EvalTask(
                 task_id=tdir.name,
@@ -291,8 +293,9 @@ def load_terminal_bench_tasks(tasks_dir: Path, limit: int | None = None, task_id
                     "docker_image": env.get("docker_image", ""),
                     "cpus": float(env.get("cpus", 1)),
                     "memory_mb": _parse_memory_mb(env, 2048),
+                    "storage_mb": storage_mb,
                     "allow_internet": bool(env.get("allow_internet", True)),
-                    "verifier_timeout_s": float(verifier.get("timeout_sec", 900)),
+                    "verifier_timeout_s": float(verifier.get("timeout_sec", 900)) * v_mult,
                 },
             )
         )
@@ -699,6 +702,15 @@ def run_coding_task_docker(
     egress_identity = os.environ.get("TB21_IDENTITY_JSON", "")
     egress_tls = bool(egress_identity) or os.environ.get("TB21_EGRESS_TLS") == "1"
     if benchmark == "terminal_bench_2_1" and task.meta.get("allow_internet", True):
+        # Archived Debian releases (stretch/buster/bullseye) moved debian-security upstream to archive.debian.org
+        extra_Prep.append(
+            'if [ -f /etc/os-release ] && grep -qE \'^VERSION_CODENAME="?(stretch|buster|bullseye)"?$\' /etc/os-release; then '
+            'for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do '
+            '[ -f "$f" ] && sed -i -E \'s#https?://(deb|security)\\.debian\\.org/debian-security#http://archive.debian.org/debian-security#g\' "$f"; '
+            'done; '
+            'mkdir -p /etc/apt/apt.conf.d && echo \'Acquire::Check-Valid-Until "false";\' >/etc/apt/apt.conf.d/99archive-valid; '
+            'fi'
+        )
         if egress_mode != "off":
             if egress_tls and not egress_identity:
                 egress_identity = ensure_tb21_identity(run_dir, Path(task.meta["task_dir"]).parent)
@@ -777,6 +789,11 @@ def run_coding_task_docker(
             str(cpus),
             "--memory",
             f"{memory_mb}m",
+            *(
+                ["--ulimit", f"fsize={int(task.meta['storage_mb']) * 1024 * 1024}"]
+                if task.meta.get("storage_mb")
+                else []
+            ),
             "--network",
             network,
             *(["--dns", "127.0.0.1"] if egress is not None else []),

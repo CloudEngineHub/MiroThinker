@@ -552,3 +552,20 @@ def test_aa_lcr_default_judge_and_regrade(tmp_path: Path):
         regrade=True,
     )
     assert s3["score"] == 1.0
+
+
+def test_tb21_loader_verifier_timeout_multiplier_and_storage_ulimit(tmp_path: Path):
+    from coding.run_coding import load_terminal_bench_tasks
+
+    tdir = tmp_path / "sample-task"
+    tdir.mkdir()
+    (tdir / "instruction.md").write_text("Solve it.", encoding="utf-8")
+    (tdir / "task.toml").write_text(
+        '[environment]\ndocker_image = "img:1"\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 1024\n'
+        '[verifier]\ntimeout_sec = 300\n',
+        encoding="utf-8",
+    )
+    loaded = load_terminal_bench_tasks(tmp_path)
+    assert len(loaded) == 1
+    assert loaded[0].meta["verifier_timeout_s"] == 600.0
+    assert loaded[0].meta["storage_mb"] == 1024
