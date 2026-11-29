@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -62,6 +63,8 @@ def run_batch(
     max_attempts: int = 3,
     only_grade: bool = False,
     only_generate: bool = False,
+    pipeline_grade: bool = False,
+    on_task_complete: Callable[[EvalTask], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute generation and/or grading concurrently with automatic resume and transient retries."""
     run_dir = Path(run_dir).resolve()
@@ -77,45 +80,29 @@ def run_batch(
         },
     )
 
-    if not only_grade and generate_fn is not None:
-        def _run_one(task: EvalTask) -> tuple[str, dict]:
-            tdir = tasks_root / task.task_id
-            tdir.mkdir(parents=True, exist_ok=True)
-            existing = read_json(tdir / "_meta.json")
-            if generation_done(existing):
-                return task.task_id, existing  # type: ignore[return-value]
-            last_meta: dict = {}
-            for attempt in range(1, max_attempts + 1):
-                # Invalidate any stale grade before re-generating
-                (tdir / "_grade.json").unlink(missing_ok=True)
-                last_meta = generate_fn(task, tdir)
-                last_meta["attempt"] = attempt
-                write_json(tdir / "_meta.json", last_meta)
-                cat = (last_meta.get("failure") or {}).get("category")
-                if cat not in TRANSIENT_FAILURES:
-                    break
-                if attempt < max_attempts:
-                    time.sleep(min(30.0, 2.0**attempt))
-            return task.task_id, last_meta
-
-        done_count = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-            futs = {pool.submit(_run_one, t): t for t in tasks}
-            for fut in concurrent.futures.as_completed(futs):
-                tid, meta = fut.result()
-                done_count += 1
-                status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
-                if done_count == 1 or done_count % max(1, min(25, len(tasks) // 10 or 1)) == 0 or done_count == len(tasks):
-                    print(f"[generate {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
-
-    if only_generate or grade_fn is None:
-        summary = {"planned_tasks": len(tasks), "only_generate": True}
-        write_json(run_dir / "summary.json", summary)
-        return summary
-
-    grades: list[dict] = []
+    def _run_one(task: EvalTask) -> tuple[str, dict]:
+        assert generate_fn is not None
+        tdir = tasks_root / task.task_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        existing = read_json(tdir / "_meta.json")
+        if generation_done(existing):
+            return task.task_id, existing  # type: ignore[return-value]
+        last_meta: dict = {}
+        for attempt in range(1, max_attempts + 1):
+            # Invalidate any stale grade before re-generating
+            (tdir / "_grade.json").unlink(missing_ok=True)
+            last_meta = generate_fn(task, tdir)
+            last_meta["attempt"] = attempt
+            write_json(tdir / "_meta.json", last_meta)
+            cat = (last_meta.get("failure") or {}).get("category")
+            if cat not in TRANSIENT_FAILURES:
+                break
+            if attempt < max_attempts:
+                time.sleep(min(30.0, 2.0**attempt))
+        return task.task_id, last_meta
 
     def _grade_one(task: EvalTask) -> dict:
+        assert grade_fn is not None
         tdir = tasks_root / task.task_id
         meta = read_json(tdir / "_meta.json")
         if not generation_done(meta):
@@ -131,8 +118,79 @@ def run_batch(
         write_json(tdir / "_grade.json", grade)
         return grade
 
+    log_step = max(1, min(25, len(tasks) // 10 or 1))
+    if (
+        pipeline_grade
+        and not only_grade
+        and not only_generate
+        and generate_fn is not None
+        and grade_fn is not None
+    ):
+        grade_sem = threading.Semaphore(max(1, grade_concurrency))
+        indexed_grades: list[tuple[int, dict]] = []
+
+        def _pipeline_one(item: tuple[int, EvalTask]) -> tuple[int, str, dict, dict]:
+            idx, task = item
+            try:
+                tid, meta = _run_one(task)
+                with grade_sem:
+                    grade = _grade_one(task)
+                return idx, tid, meta, grade
+            finally:
+                if on_task_complete is not None:
+                    on_task_complete(task)
+
+        done_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            futs = [pool.submit(_pipeline_one, (i, t)) for i, t in enumerate(tasks)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, tid, meta, grade = fut.result()
+                indexed_grades.append((idx, grade))
+                done_count += 1
+                status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
+                if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
+                    print(f"[task {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+
+        grades = [g for _, g in sorted(indexed_grades, key=lambda x: x[0])]
+        summary = aggregate_fn(grades, len(tasks))
+        write_json(run_dir / "summary.json", summary)
+        return summary
+
+    if not only_grade and generate_fn is not None:
+        release_after_gen = only_generate or grade_fn is None
+
+        def _gen_wrapped(task: EvalTask) -> tuple[str, dict]:
+            try:
+                return _run_one(task)
+            finally:
+                if release_after_gen and on_task_complete is not None:
+                    on_task_complete(task)
+
+        done_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            futs = {pool.submit(_gen_wrapped, t): t for t in tasks}
+            for fut in concurrent.futures.as_completed(futs):
+                tid, meta = fut.result()
+                done_count += 1
+                status = "ok" if generation_done(meta) else f"failed({(meta.get('failure') or {}).get('category')})"
+                if done_count == 1 or done_count % log_step == 0 or done_count == len(tasks):
+                    print(f"[generate {done_count}/{len(tasks)}] {tid}: {status}", flush=True)
+
+    if only_generate or grade_fn is None:
+        summary = {"planned_tasks": len(tasks), "only_generate": True}
+        write_json(run_dir / "summary.json", summary)
+        return summary
+
+    def _grade_wrapped(task: EvalTask) -> dict:
+        try:
+            return _grade_one(task)
+        finally:
+            if on_task_complete is not None:
+                on_task_complete(task)
+
+    grades = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, grade_concurrency)) as pool:
-        for grade in pool.map(_grade_one, tasks):
+        for grade in pool.map(_grade_wrapped, tasks):
             grades.append(grade)
 
     summary = aggregate_fn(grades, len(tasks))

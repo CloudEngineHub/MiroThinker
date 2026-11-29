@@ -67,3 +67,7 @@ You can also pre-build or inspect a benchmark identity file directly:
 ```bash
 python -m coding.egress_proxy.leakrules build-identity /path/to/terminal-bench-2.1 tb21_identity.json
 ```
+
+## Task Image Disk Lifecycle
+
+Full Coding benchmarks span hundreds of gigabytes of task images (89 in Terminal-Bench 2.1, 500 in SWE-bench Verified, 642 in SWE-bench Pro). `run_coding.py` pipelines per-task generation and grading and automatically removes each task image once no unfinished task or container references it, bounding local Docker disk usage to `O(concurrency)`. Set `MT2_CLEANUP_TASK_IMAGES=0` to retain all task images on disk across runs.

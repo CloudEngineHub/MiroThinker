@@ -36,6 +36,82 @@ PROMPTS = HERE / "prompts"
 HOOKS = HERE / "runtime_hooks"
 DEFAULT_POLICY = HERE / "egress_proxy" / "policy.json"
 _IDENTITY_LOCK = threading.Lock()
+CLEANUP_IMAGES_ENV = "MT2_CLEANUP_TASK_IMAGES"
+
+
+class TaskImageLeaseManager:
+    """Reference-counted task Docker image lifecycle manager bounding host disk footprint to O(concurrency)."""
+
+    def __init__(
+        self,
+        tasks: list[EvalTask],
+        *,
+        enabled: bool,
+        protected_images: set[str] | None = None,
+        rmi_fn=None,
+    ):
+        self.enabled = enabled
+        self.protected = {x for x in (protected_images or set()) if x}
+        self._lock = threading.Lock()
+        self._unfinished: set[str] = {t.task_id for t in tasks}
+        self._task_images: dict[str, set[str]] = {}
+        for t in tasks:
+            img = str(t.meta.get("docker_image") or "").strip()
+            self._task_images[t.task_id] = {img} if img else set()
+        self._rmi_fn = rmi_fn or self._default_rmi
+
+    @staticmethod
+    def should_enable(*, execution_mode: str, benchmark: str, only_generate: bool) -> bool:
+        if execution_mode != "docker":
+            return False
+        raw = os.environ.get(CLEANUP_IMAGES_ENV, "auto").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return False
+        if raw in ("1", "true", "yes", "always"):
+            return True
+        return (not only_generate) or benchmark == "terminal_bench_2_1"
+
+    @staticmethod
+    def _default_rmi(image: str) -> bool:
+        ps = subprocess.run(
+            ["docker", "ps", "-a", "-q", "--filter", f"ancestor={image}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if ps.returncode != 0 or ps.stdout.strip():
+            return False
+        rm = subprocess.run(["docker", "image", "rm", image], capture_output=True, text=True, timeout=120)
+        return rm.returncode == 0
+
+    def bind(self, task_id: str, image: str) -> None:
+        img = (image or "").strip()
+        if not img:
+            return
+        with self._lock:
+            self._task_images.setdefault(task_id, set()).add(img)
+
+    def release_task(self, task: EvalTask) -> list[str]:
+        if not self.enabled:
+            return []
+        candidates: list[str] = []
+        with self._lock:
+            self._unfinished.discard(task.task_id)
+            imgs = set(self._task_images.get(task.task_id, ()))
+            for img in sorted(imgs):
+                if img in self.protected:
+                    continue
+                if any(img in self._task_images.get(other, ()) for other in self._unfinished):
+                    continue
+                candidates.append(img)
+        removed: list[str] = []
+        for img in candidates:
+            try:
+                if self._rmi_fn(img):
+                    removed.append(img)
+            except Exception:  # noqa: BLE001 - best-effort disk reclamation must never fail a completed task
+                pass
+        return removed
 
 
 def ensure_tb21_identity(run_dir: Path, tasks_dir: Path) -> str:
@@ -489,6 +565,7 @@ def run_coding_task_docker(
     args: argparse.Namespace,
     api_key: str,
     run_dir: Path,
+    image_leases: TaskImageLeaseManager | None = None,
 ) -> dict[str, Any]:
     """Full isolated Docker execution matching the MiroThinker-2.0 Coding evaluation protocol."""
     control = task_dir / "control"
@@ -523,6 +600,8 @@ def run_coding_task_docker(
         if benchmark == "terminal_bench_2_1"
         else str(task.meta["docker_image"])
     )
+    if image_leases is not None:
+        image_leases.bind(task.task_id, image)
     cpus = float(task.meta.get("cpus", 1.0))
     memory_mb = int(task.meta.get("memory_mb", 4096 if benchmark != "terminal_bench_2_1" else 2048))
     wall_s = float(14400 if benchmark == "terminal_bench_2_1" else 9000)
@@ -911,6 +990,19 @@ def main(argv: list[str] | None = None) -> int:
         agg_fn = aggregate_swe_verified
 
     out_dir = Path(args.output_dir).resolve()
+    image_leases = TaskImageLeaseManager(
+        tasks,
+        enabled=TaskImageLeaseManager.should_enable(
+            execution_mode=args.execution_mode,
+            benchmark=args.benchmark,
+            only_generate=args.only_generate,
+        ),
+        protected_images={
+            egress_ctl.DEFAULT_IMAGE,
+            os.environ.get(egress_ctl.IMAGE_ENV, ""),
+            "mirothinker2-raven-work:latest",
+        },
+    )
     gen_fn = None
     if not args.only_grade:
         preflight_coding(
@@ -942,6 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
                 args=args,
                 api_key=api_key,
                 run_dir=out_dir,
+                image_leases=image_leases,
             )
 
     summary = run_batch(
@@ -961,6 +1054,8 @@ def main(argv: list[str] | None = None) -> int:
         grade_concurrency=args.concurrency,
         only_generate=args.only_generate,
         only_grade=args.only_grade,
+        pipeline_grade=True,
+        on_task_complete=image_leases.release_task,
     )
     write_json(out_dir / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
