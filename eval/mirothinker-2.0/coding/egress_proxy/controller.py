@@ -356,14 +356,32 @@ class Egress:
             [(MITM_PORT, f"interceptor in {self.container}")] if s["tls"] else []
         )
         for port, what in probes:
-            probe = f"import socket; socket.create_connection(('127.0.0.1', {port}), timeout=3)"
-            wait_for(
-                lambda probe=probe: subprocess.run(
-                    ["docker", "exec", self.container, "python3", "-c", probe], capture_output=True, timeout=30
-                ).returncode
-                == 0,
-                what,
-            )
+            marker = d / f".ready-{port}"
+
+            def _probe_port(port: int = port, marker: Path = marker) -> bool:
+                marker.unlink(missing_ok=True)
+                subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        "-d",
+                        self.container,
+                        "python3",
+                        "-c",
+                        f"import socket; s=socket.create_connection(('127.0.0.1',{port}),2); s.close(); "
+                        f"open('/egress/{marker.name}','w').write('ok')",
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                )
+                for _ in range(20):
+                    if marker.is_file():
+                        marker.unlink(missing_ok=True)
+                        return True
+                    time.sleep(0.1)
+                return False
+
+            wait_for(_probe_port, what)
         self.spec = {
             "network": self.network,
             "subnet": self.subnet,

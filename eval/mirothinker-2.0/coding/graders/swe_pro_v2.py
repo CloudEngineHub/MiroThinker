@@ -97,25 +97,24 @@ class DockerBox:
         raise RuntimeError(f"docker run {name} failed 3 times: {last}")
 
     def put(self, host_path: Path, dest: str) -> None:
+        # Enforce the DockerBox single-channel invariant: never invoke raw synchronous `docker exec`
+        # (which returns early on proxied Docker daemons and races subsequent `docker cp`); always
+        # synchronize directory preparation via `self.run` (`docker exec -d` + rc_file barrier).
         if host_path.is_dir():
-            _docker(
-                [
-                    "exec",
-                    "-u",
-                    "0",
-                    self.name,
-                    "sh",
-                    "-c",
-                    f"rm -rf -- {shlex.quote(dest)} && mkdir -p -- {shlex.quote(dest)}",
-                ],
-                timeout=120,
-                check=True,
+            rc, out = self.run(
+                f"rm -rf -- {shlex.quote(dest)} && mkdir -p -- {shlex.quote(dest)}",
+                timeout_s=120,
+                user="0",
             )
+            if rc != 0:
+                raise RuntimeError(f"DockerBox.put dir prep {dest} failed (rc={rc}): {out[-400:]}")
             _docker(["cp", f"{host_path}/.", f"{self.name}:{dest}"], timeout=1800, check=True)
         else:
             parent = str(Path(dest).parent)
-            if parent and parent != "/":
-                _docker(["exec", "-u", "0", self.name, "mkdir", "-p", "--", parent], timeout=60)
+            if parent not in ("", "/", "/tmp"):
+                rc, out = self.run(f"mkdir -p -- {shlex.quote(parent)}", timeout_s=60, user="0")
+                if rc != 0:
+                    raise RuntimeError(f"DockerBox.put parent prep {parent} failed (rc={rc}): {out[-400:]}")
             _docker(["cp", str(host_path), f"{self.name}:{dest}"], timeout=1800, check=True)
 
     def get(self, src: str, host_path: Path) -> bool:
@@ -176,7 +175,7 @@ class DockerBox:
             check=True,
         )
         deadline, started = time.time() + timeout_s + 120.0, time.time()
-        next_status, poll, rc = started + 30.0, 2.0, None
+        next_status, poll, rc = started + 30.0, 0.25, None
         while time.time() < deadline:
             time.sleep(poll)
             raw = self.read_text(rc_file)
@@ -190,8 +189,8 @@ class DockerBox:
                 next_status = time.time() + 30.0
                 if self.status() not in ("running", "created"):
                     break
-            if time.time() - started > 60:
-                poll = min(10.0, poll * 1.5)
+            limit = 10.0 if (time.time() - started > 60) else 2.0
+            poll = min(limit, poll * 1.6)
         return rc, self.read_text(log_file) or ""
 
     def remove(self) -> None:

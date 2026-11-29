@@ -408,17 +408,27 @@ def test_dockerbox_put_non_nesting_and_proxy_single_exchange(tmp_path: Path, mon
     src_dir.mkdir()
     (src_dir / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     recorded_cmds: list[list[str]] = []
+    injected_scripts: list[str] = []
 
     def fake_docker(args: list[str], **_kw):
         recorded_cmds.append(list(args))
+        if len(args) >= 3 and args[0] == "cp" and not args[1].startswith("cid-1:"):
+            p = Path(args[1])
+            if p.is_file() and p.name == "s":
+                injected_scripts.append(p.read_text(encoding="utf-8"))
         return sp.CompletedProcess(["docker", *args], 0, "", "")
 
     monkeypatch.setattr(swe_pro_v2, "_docker", fake_docker)
+    monkeypatch.setattr(swe_pro_v2.DockerBox, "read_text", lambda self, src: "0\n" if src.endswith(".rc") else "")
+    monkeypatch.setattr(swe_pro_v2.time, "sleep", lambda _s: None)
     box = swe_pro_v2.DockerBox("cid-1")
     box.put(src_dir, "/tests")
-    assert recorded_cmds[0][:5] == ["exec", "-u", "0", "cid-1", "sh"]
-    assert "rm -rf -- /tests && mkdir -p -- /tests" in recorded_cmds[0][-1]
-    assert recorded_cmds[1] == ["cp", f"{src_dir}/.", "cid-1:/tests"]
+    # Strict invariant: never invoke non-detached `docker exec` (which races `docker cp` on proxied Docker hosts)
+    exec_calls = [c for c in recorded_cmds if c and c[0] == "exec"]
+    assert len(exec_calls) == 1
+    assert exec_calls[0][1] == "-d"
+    assert "rm -rf -- /tests && mkdir -p -- /tests" in injected_scripts[0]
+    assert recorded_cmds.index(exec_calls[0]) < recorded_cmds.index(["cp", f"{src_dir}/.", "cid-1:/tests"])
 
     # Verify plain-HTTP GET through Proxy terminates immediately even when client keeps write-half open
     async def _run_http_exchange() -> bytes:
