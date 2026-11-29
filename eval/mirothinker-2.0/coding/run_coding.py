@@ -676,6 +676,26 @@ def run_coding_task_docker(
     pyhooks = control / "pyhooks"
     pyhooks.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(HOOKS / "sitecustomize.py", pyhooks / "sitecustomize.py")
+    host_ca_candidates: list[Path] = sorted(raven_venv.glob("lib/python*/site-packages/certifi/cacert.pem"))
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        host_ca_candidates.append(Path(certifi.where()))
+    except Exception:  # noqa: BLE001
+        pass
+    host_ca_candidates.extend(
+        Path(p)
+        for p in (
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        )
+    )
+    for ca_cand in host_ca_candidates:
+        if ca_cand.is_file() and ca_cand.stat().st_size > 0:
+            shutil.copyfile(ca_cand, control / "host-ca-bundle.pem")
+            break
     for item in [control, *control.rglob("*")]:
         try:
             item.chmod(0o777 if item.is_dir() else 0o666)
@@ -936,7 +956,13 @@ def run_coding_task_docker(
                 for pvar in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                     venv_map[pvar] = egress_upstream
                 venv_map["no_proxy"] = venv_map["NO_PROXY"] = "127.0.0.1,localhost"
-            v_env = "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in venv_map.items()) + "\n"
+            v_env = (
+                "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in venv_map.items()) + "\n"
+                'for _ca_var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do '
+                'eval "_ca_val=\\${$_ca_var:-}"; '
+                'if [ -n "$_ca_val" ] && [ ! -r "$_ca_val" ]; then unset "$_ca_var"; fi; '
+                "done\n"
+            )
             v_timeout = float(task.meta.get("verifier_timeout_s", 900))
             box.run("mkdir -p /logs/verifier /logs/agent /opt/uv-python-rw", timeout_s=30, user="0")
             v_rc, v_log = box.run(

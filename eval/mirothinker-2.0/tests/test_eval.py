@@ -779,3 +779,38 @@ def test_dockerbox_alpine_sh_no_nohup_and_proxy_upstream_head_timeout(monkeypatc
     assert resp.startswith(b"HTTP/1.1 502 Bad Gateway")
     assert recs[-1]["status"] == 502
     assert recs[-1]["error"] == "upstream_head_timeout"
+
+
+def test_ca_inject_no_dangling_symlink_and_verifier_ca_guard(tmp_path: Path):
+    import inspect
+    import subprocess
+    import coding.run_coding as rc_mod
+
+    ca_script = (EVAL_ROOT / "coding" / "egress_proxy" / "ca_inject.sh").read_text(encoding="utf-8")
+    assert "none-link" not in ca_script
+    assert "ln -sfn /etc/ssl/certs/ca-certificates.crt" not in ca_script
+    assert 'FALLBACK=${2:-/control/host-ca-bundle.pem}' in ca_script
+
+    src = inspect.getsource(rc_mod.run_coding_task_docker)
+    assert 'control / "host-ca-bundle.pem"' in src
+    assert "for _ca_var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE" in src
+
+    # Verify the verifier shell guard unsets dangling/unreadable SSL_CERT_FILE while keeping readable ones
+    dangling = tmp_path / "dangling.pem"
+    dangling.symlink_to(tmp_path / "missing-target.pem")
+    valid = tmp_path / "valid.pem"
+    valid.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+    guard_sh = (
+        'for _ca_var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do '
+        'eval "_ca_val=\\${$_ca_var:-}"; '
+        'if [ -n "$_ca_val" ] && [ ! -r "$_ca_val" ]; then unset "$_ca_var"; fi; '
+        "done\n"
+        'printf "SSL=%s\\nREQ=%s\\n" "${SSL_CERT_FILE:-UNSET}" "${REQUESTS_CA_BUNDLE:-UNSET}"\n'
+    )
+    out = subprocess.check_output(
+        ["sh", "-c", guard_sh],
+        env={"PATH": "/usr/bin:/bin", "SSL_CERT_FILE": str(dangling), "REQUESTS_CA_BUNDLE": str(valid)},
+        text=True,
+    )
+    assert f"SSL=UNSET\nREQ={valid}\n" == out

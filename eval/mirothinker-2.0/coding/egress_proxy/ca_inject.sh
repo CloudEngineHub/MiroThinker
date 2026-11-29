@@ -3,6 +3,7 @@ set +e
 CA=/usr/local/share/ca-certificates/local-gateway-root.crt
 mkdir -p /usr/local/share/ca-certificates
 SRC=${1:-/tmp/.lgw-ca.crt}
+FALLBACK=${2:-/control/host-ca-bundle.pem}
 cp "$SRC" "$CA" && rm -f "$SRC" 2>/dev/null
 chmod 644 "$CA"
 MARK=$(sed -n 2p "$CA")
@@ -15,7 +16,7 @@ for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /et
   case "$seen" in *" $r "*) continue;; esac
   seen="$seen$r "
   [ -z "$sys" ] && sys=$r
-  grep -qF "$MARK" "$r" || { printf '\n' >> "$r"; cat "$CA" >> "$r"; }
+  [ -w "$r" ] && { grep -qF "$MARK" "$r" || { printf '\n' >> "$r"; cat "$CA" >> "$r"; }; }
   n_sys=$((n_sys+1))
 done
 if command -v openssl >/dev/null 2>&1 && [ -d /etc/ssl/certs ]; then
@@ -24,9 +25,16 @@ fi
 n_certifi=0; first_certifi=""
 for f in $(find / -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -name cacert.pem -print 2>/dev/null); do
   [ -z "$first_certifi" ] && first_certifi=$f
-  grep -qF "$MARK" "$f" || { printf '\n' >> "$f"; cat "$CA" >> "$f"; }
+  [ -w "$f" ] && { grep -qF "$MARK" "$f" || { printf '\n' >> "$f"; cat "$CA" >> "$f"; }; }
   n_certifi=$((n_certifi+1))
 done
+if [ -z "$sys" ] && [ -z "$first_certifi" ]; then
+  if [ -f "$FALLBACK" ] && [ -s "$FALLBACK" ]; then
+    first_certifi=$FALLBACK
+  else
+    first_certifi=$(find / -maxdepth 7 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -name cacert.pem -print 2>/dev/null | head -n 1)
+  fi
+fi
 n_java=0
 for k in $(find / -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -name cacerts -path '*security*' -print 2>/dev/null); do
   kt="$(dirname "$(dirname "$(dirname "$k")")")/bin/keytool"
@@ -36,11 +44,10 @@ for k in $(find / -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o 
 done
 B=/etc/ssl/local-ca-bundle.pem
 mkdir -p /etc/ssl
-if [ -n "$sys" ]; then cp "$sys" "$B"; src=system
-elif [ -n "$first_certifi" ]; then cp "$first_certifi" "$B"; src=certifi
-else ln -sfn /etc/ssl/certs/ca-certificates.crt "$B"; src=none-link; fi
-if [ "$src" != none-link ]; then
-  grep -qF "$MARK" "$B" || { printf '\n' >> "$B"; cat "$CA" >> "$B"; }
-  chmod 644 "$B"
-fi
+rm -f "$B"
+if [ -n "$sys" ]; then cp -L "$sys" "$B"; src=system
+elif [ -n "$first_certifi" ]; then cp -L "$first_certifi" "$B"; src=certifi
+else cp "$CA" "$B"; src=ca-only; fi
+grep -qF "$MARK" "$B" || { printf '\n' >> "$B"; cat "$CA" >> "$B"; }
+chmod 644 "$B"
 echo "EHUB_CA sys=${sys:-none} n_sys=$n_sys n_certifi=$n_certifi n_java=$n_java bundle_src=$src"
