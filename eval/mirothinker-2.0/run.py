@@ -15,18 +15,18 @@ if str(ROOT) not in sys.path:
 # (domain, canonical_benchmark_id, summary)
 BENCHMARK_REGISTRY: dict[str, tuple[str, str]] = {
     # Coding
-    "terminal_bench_2_1": ("coding", "Terminal-Bench 2.1 (89 tasks)"),
-    "swe_pro_v2": ("coding", "SWE-bench Pro v2.0.0 (642 tasks)"),
-    "swe_verified": ("coding", "SWE-bench Verified (500 tasks)"),
+    "terminal_bench_2_1": ("coding", "Terminal-Bench 2.1 (89 tasks, avg@10)"),
+    "swe_pro_v2": ("coding", "SWE-bench Pro v2.0.0 (642 tasks, avg@3)"),
+    "swe_verified": ("coding", "SWE-bench Verified (500 tasks, avg@3)"),
     # Work
-    "gdpval": ("work", "GDPval gold subset (220 tasks)"),
-    "jobbench": ("work", "JobBench main split (65 tasks)"),
-    "workspace_bench_lite": ("work", "Workspace-Bench Lite (100 tasks)"),
+    "gdpval": ("work", "GDPval gold subset (220 tasks, avg@1)"),
+    "jobbench": ("work", "JobBench main split (65 tasks, avg@1)"),
+    "workspace_bench_lite": ("work", "Workspace-Bench Lite (100 tasks, avg@1)"),
     # Deep Research
-    "browsecomp": ("deep_research", "BrowseComp full (1,266 tasks)"),
-    "browsecomp_zh": ("deep_research", "BrowseComp-ZH full (289 tasks)"),
-    "xbench_deepsearch": ("deep_research", "xBench-DeepSearch 2510 (100 tasks)"),
-    "hle": ("deep_research", "HLE text-only (2,158 tasks)"),
+    "browsecomp": ("deep_research", "BrowseComp full (1,266 tasks, avg@1)"),
+    "browsecomp_zh": ("deep_research", "BrowseComp-ZH full (289 tasks, avg@3)"),
+    "xbench_deepsearch": ("deep_research", "xBench-DeepSearch 2510 (100 tasks, avg@3)"),
+    "hle": ("deep_research", "HLE text-only (2,158 tasks, avg@1)"),
     # General
     "aime2026": ("general", "AIME 2026 (30 tasks, avg@8)"),
     "hmmt_feb2026": ("general", "HMMT February 2026 (33 tasks, avg@8)"),

@@ -3,8 +3,8 @@
 Batch runner and two-stage short-answer grader for the four Deep Research benchmarks, using Raven's `max` research agent (`harnesses/mirothinker2/raven-research/`):
 
 - **BrowseComp** (`browsecomp`, 1,266 questions, `avg@1`)
-- **BrowseComp-ZH** (`browsecomp_zh`, 289 questions, `avg@1`)
-- **xBench-DeepSearch** (`xbench_deepsearch`, 2510 split, 100 questions, `avg@1`)
+- **BrowseComp-ZH** (`browsecomp_zh`, 289 questions, `avg@3`)
+- **xBench-DeepSearch** (`xbench_deepsearch`, 2510 split, 100 questions, `avg@3`)
 - **HLE** (`hle`, text-only subset, 2,158 questions, `avg@1`)
 
 ## Directory Layout

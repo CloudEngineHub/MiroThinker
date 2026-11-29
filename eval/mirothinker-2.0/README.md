@@ -1,8 +1,6 @@
 # MiroThinker-2.0 preview Evaluation
 
-This directory contains the evaluation runners, graders, and protocol settings of **[MiroThinker-2.0 preview](https://huggingface.co/miromind-ai/MiroThinker-2.0-preview)**, as described in the technical report.
-
-<!-- TODO(2.0): link the technical report once it is public. -->
+This directory contains the evaluation runners, graders, and protocol settings of **[MiroThinker-2.0 preview](https://huggingface.co/miromind-ai/MiroThinker-2.0-preview)**, as described in the [technical report](../../reports/MiroThinker-2.0-Technical-Report.pdf).
 
 ## Quick Start
 
@@ -70,15 +68,15 @@ On all benchmarks we sample with a temperature of 1.0, top-p of 0.95, and top-k 
 
 | Domain | Benchmark | `--benchmark` | Version / subset | Tasks | Runs | Scoring |
 |:--|:--|:--|:--|--:|--:|:--|
-| [Coding](coding/README.md) | Terminal-Bench | `terminal_bench_2_1` | 2.1 | 89 | 5 | tests of the task |
+| [Coding](coding/README.md) | Terminal-Bench | `terminal_bench_2_1` | 2.1 | 89 | 10 | tests of the task |
 | | SWE-bench Pro | `swe_pro_v2` | v2.0.0 | 642 | 3 | hidden tests |
 | | SWE-bench Verified | `swe_verified` | full | 500 | 3 | hidden tests |
 | [Work](work/README.md) | GDPval | `gdpval` | gold subset | 220 | 1 | Elo, pairwise LLM judge |
 | | JobBench | `jobbench` | main split | 65 | 1 | rubric, LLM judge |
 | | Workspace-Bench | `workspace_bench_lite` | Lite | 100 | 1 | rubric, LLM judge |
 | [Deep research](deep_research/README.md) | BrowseComp | `browsecomp` | full | 1,266 | 1 | string match, then LLM judge |
-| | BrowseComp-ZH | `browsecomp_zh` | full | 289 | 1 | string match, then LLM judge |
-| | xBench-DeepSearch | `xbench_deepsearch` | 2510 | 100 | 1 | LLM judge |
+| | BrowseComp-ZH | `browsecomp_zh` | full | 289 | 3 | string match, then LLM judge |
+| | xBench-DeepSearch | `xbench_deepsearch` | 2510 | 100 | 3 | LLM judge |
 | | HLE | `hle` | text-only | 2,158 | 1 | LLM judge |
 | [General](general/README.md) | AIME | `aime2026` | 2026 | 30 | 8 | rule-based answer check |
 | | HMMT | `hmmt_feb2026` | February 2026 | 33 | 8 | rule-based answer check |
