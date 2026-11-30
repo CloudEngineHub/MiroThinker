@@ -33,7 +33,11 @@ if str(ROOT) not in sys.path:
 from coding.egress_proxy import controller as egress_ctl, leakrules as egress_leakrules  # noqa: E402
 from coding.graders.swe_pro_v2 import DockerBox, SYSCTLS, aggregate_swe_pro_v2, grade_swe_pro_v2_task  # noqa: E402
 from coding.graders.swe_verified_grade import PACKAGES, scrub_script  # noqa: E402
-from coding.graders.terminal_bench import aggregate_terminal_bench, grade_terminal_bench_task  # noqa: E402
+from coding.graders.terminal_bench import (  # noqa: E402
+    aggregate_terminal_bench,
+    grade_terminal_bench_task,
+    verdict as tb21_verdict,
+)
 from common.runner import EvalTask, run_batch, write_json  # noqa: E402
 from common.stats import bootstrap_ci  # noqa: E402
 from common.unix_forwarder import UnixModelForwarder, resolve_shared_tmp_root  # noqa: E402
@@ -1050,6 +1054,74 @@ def run_coding_task_local(
         shutil.rmtree(sock_dir, ignore_errors=True)
 
 
+def run_tb21_verifier(
+    *,
+    box: DockerBox,
+    tests_dir: Path,
+    verifier_out: Path,
+    verifier_log_path: Path,
+    venv_map: dict[str, str],
+    v_timeout: float,
+    workdir: str,
+    retry_delay_s: float = 3.0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run Terminal-Bench 2.1's `tests/test.sh` in the finished container and parse its verdict.
+
+    If the first verifier invocation finishes without writing a CTRF report (`verifier_no_report`,
+    such as a transient proxy `502` or unpopulated apt lists during `curl` / `uv` bootstrap),
+    retry `test.sh` once inside the same container before treating any remaining missing verdict
+    as a retryable `environment` failure.
+    """
+    box.put(tests_dir, "/tests")
+    env_with_retries = {"UV_HTTP_RETRIES": "5", **venv_map}
+    v_env = (
+        "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env_with_retries.items()) + "\n"
+        'for _ca_var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do '
+        'eval "_ca_val=\\${$_ca_var:-}"; '
+        'if [ -n "$_ca_val" ] && [ ! -r "$_ca_val" ]; then unset "$_ca_var"; fi; '
+        "done\n"
+    )
+    run_cmd = f"{v_env}if command -v bash >/dev/null 2>&1; then bash /tests/test.sh; else sh /tests/test.sh; fi\n"
+    box.run("mkdir -p /logs/verifier /logs/agent /opt/uv-python-rw", timeout_s=30, user="0")
+    v_rc, v_log = box.run(run_cmd, timeout_s=v_timeout, user="0", workdir=workdir)
+    shutil.rmtree(verifier_out, ignore_errors=True)
+    box.get("/logs/verifier", verifier_out)
+    v_verdict = tb21_verdict(verifier_out)
+    verifier_attempts = 1
+
+    if v_verdict["status"] == "verifier_no_report" and v_rc not in (None, 124):
+        if retry_delay_s > 0:
+            time.sleep(retry_delay_s)
+        verifier_attempts = 2
+        repair_cmd = (
+            f"{v_env}set +e\n"
+            "rm -rf /logs/verifier && mkdir -p /logs/verifier\n"
+            "if ! command -v curl >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
+            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; "
+            "fi\n"
+            "if command -v bash >/dev/null 2>&1; then bash /tests/test.sh; else sh /tests/test.sh; fi\n"
+        )
+        v_rc2, v_log2 = box.run(repair_cmd, timeout_s=v_timeout, user="0", workdir=workdir)
+        v_rc = v_rc2
+        v_log = f"{v_log}\n--- verifier retry (after verifier_no_report) ---\n{v_log2}"
+        shutil.rmtree(verifier_out, ignore_errors=True)
+        box.get("/logs/verifier", verifier_out)
+        v_verdict = tb21_verdict(verifier_out)
+
+    verifier_log_path.write_text(v_log, encoding="utf-8")
+    reward_file = verifier_out / "reward.txt"
+    has_reward = reward_file.is_file() and bool(reward_file.read_text(encoding="utf-8", errors="replace").strip())
+    verifier_meta = {
+        "verifier_rc": v_rc,
+        "verifier_timed_out": v_rc in (None, 124),
+        "has_reward": has_reward,
+        "verifier_status": v_verdict["status"],
+        "verifier_attempts": verifier_attempts,
+    }
+    return verifier_meta, v_verdict
+
+
 def run_coding_task_docker(
     *,
     benchmark: str,
@@ -1380,9 +1452,9 @@ def run_coding_task_docker(
 
         # 6. Collect submission: container-state verifier (TB2.1) or git diff patch (SWE-Pro v2 / Verified)
         verifier_meta: dict[str, Any] = {}
+        tb21_v_status: str | None = None
         if benchmark == "terminal_bench_2_1":
             tdir = Path(task.meta["task_dir"])
-            box.put(tdir / "tests", "/tests")
             venv_map: dict[str, str] = {"UV_PYTHON_INSTALL_DIR": "/opt/uv-python-rw"}
             if egress is not None and attempt_tok is not None:
                 venv_map = egress.env(venv_map, f"{attempt_tok}.verifier")
@@ -1390,31 +1462,17 @@ def run_coding_task_docker(
                 for pvar in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                     venv_map[pvar] = egress_upstream
                 venv_map["no_proxy"] = venv_map["NO_PROXY"] = "127.0.0.1,localhost"
-            v_env = (
-                "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in venv_map.items()) + "\n"
-                'for _ca_var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do '
-                'eval "_ca_val=\\${$_ca_var:-}"; '
-                'if [ -n "$_ca_val" ] && [ ! -r "$_ca_val" ]; then unset "$_ca_var"; fi; '
-                "done\n"
-            )
             v_timeout = float(task.meta.get("verifier_timeout_s", 900))
-            box.run("mkdir -p /logs/verifier /logs/agent /opt/uv-python-rw", timeout_s=30, user="0")
-            v_rc, v_log = box.run(
-                f"{v_env}if command -v bash >/dev/null 2>&1; then bash /tests/test.sh; else sh /tests/test.sh; fi\n",
-                timeout_s=v_timeout,
-                user="0",
+            verifier_meta, v_verdict = run_tb21_verifier(
+                box=box,
+                tests_dir=tdir / "tests",
+                verifier_out=verifier_out,
+                verifier_log_path=control / "verifier.log",
+                venv_map=venv_map,
+                v_timeout=v_timeout,
                 workdir=workdir,
             )
-            (control / "verifier.log").write_text(v_log, encoding="utf-8")
-            shutil.rmtree(verifier_out, ignore_errors=True)
-            box.get("/logs/verifier", verifier_out)
-            reward_file = verifier_out / "reward.txt"
-            has_reward = reward_file.is_file() and bool(reward_file.read_text(encoding="utf-8", errors="replace").strip())
-            verifier_meta = {
-                "verifier_rc": v_rc,
-                "verifier_timed_out": v_rc is None,
-                "has_reward": has_reward,
-            }
+            tb21_v_status = v_verdict["status"]
         elif snap.get("HEAD"):
             against = snap["TREE"] if benchmark == "swe_verified" and snap.get("TREE") else snap["HEAD"]
             box.run(
@@ -1434,6 +1492,20 @@ def run_coding_task_docker(
                 "task_id": task.task_id,
                 "error": "no model request succeeded",
                 "failure": {"category": "model_service", "detail": "all_chat_failed"},
+            }
+        if benchmark == "terminal_bench_2_1" and tb21_v_status != "ok":
+            detail = f"verifier: {tb21_v_status}"
+            return {
+                "task_id": task.task_id,
+                "exec_rc": rc,
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "steps": wsum["n_calls"],
+                "offered_tools": wsum["offered_tools"],
+                "patch_bytes": 0,
+                "egress_attempt": attempt_tok,
+                **verifier_meta,
+                "error": detail,
+                "failure": {"category": "environment", "detail": detail},
             }
         return {
             "task_id": task.task_id,
@@ -1651,6 +1723,8 @@ def main(argv: list[str] | None = None) -> int:
                 image_leases=image_leases,
             )
 
+    default_max_attempts = 2 if args.benchmark == "terminal_bench_2_1" else 3
+    max_attempts = max(1, int(os.environ.get("MT2_MAX_ATTEMPTS", str(default_max_attempts))))
     summary = run_batch(
         run_dir=out_dir,
         tasks=tasks,
@@ -1666,6 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         concurrency=args.concurrency,
         grade_concurrency=args.concurrency,
+        max_attempts=max_attempts,
         only_generate=args.only_generate,
         only_grade=args.only_grade,
         regrade=args.regrade,
